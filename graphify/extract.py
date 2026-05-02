@@ -1710,6 +1710,1620 @@ def extract_verilog(path: Path) -> dict:
     return {"nodes": nodes, "edges": edges}
 
 
+def extract_al(path: Path) -> dict:
+    """Comprehensive AL (Microsoft Dynamics 365 Business Central) extractor.
+
+    Beyond the structural skeleton (objects, procedures, calls, imports), AL knowledge
+    graphs need a lot of BC-specific signal that lives in *properties*, not statements:
+      - Property-driven object references: `SourceTable`, `RunObject`, `CardPageID`,
+        `LookupPageID`, `DrillDownPageID`, `RoleCenter`, `Implements`,
+        `IncludedPermissionSets`, `Customizations`, `ObjectEntitlements`, etc.
+      - Field `TableRelation` foreign keys (simple + IF/THEN/ELSE form).
+      - FlowField `CalcFormula` (`Lookup` / `Sum` / `Count` / `Average` / `Min` / `Max`
+        / `Exist`) → references to the source table and filter columns.
+      - Report / Query / XmlPort `dataitem` references → the table the dataset
+        materialises.
+      - Permission set `tabledata` / `codeunit` / `page` / `report` grants.
+      - Test framework metadata (`Subtype = Test`, `[Test]`, `[HandlerFunctions]`).
+      - Trigger taxonomy: `OnRun` / `OnInsert` / `OnValidate` / `OnAction` / etc.
+        (these are platform hooks, not arbitrary methods).
+      - Obsolete metadata (`ObsoleteState` / `ObsoleteReason` / `ObsoleteTag`) on
+        objects, fields, enum values, and procedures (`[Obsolete(...)]`).
+      - XML-doc `///` summaries and inline `// NOTE: / // TODO: / // HACK: / // WHY:`
+        rationale comments → `rationale_for` nodes (mirrors the Python rationale pass).
+      - Enum values as first-class child nodes; `enumextension` adds values to an
+        existing enum.
+      - Procedure overload disambiguation via parameter signatures so three procedures
+        named ``Compute`` don't collapse onto one node.
+      - Numeric object runs: `Codeunit.Run(50100)` / `Page.Run(50100)` resolved against
+        a `(kind, object_id) → object_nid` map at the `extract()` boundary.
+      - Event subscribers (with `ObjectType` and element-name preserved) and publishers
+        (`BusinessEvent` / `IntegrationEvent` / `InternalEvent` / `ExternalBusinessEvent`
+        / `GlobalTriggerEvent`); subscribers and publishers across files share the same
+        synthetic event node via a stem-free canonical ID.
+      - Page layout hierarchy (`area`/`group`/`part`) and action hierarchy
+        (`area`/`group`/`action`) so navigation is queryable.
+      - Preprocessor `#if` blocks → `version_gated` attribute on contained nodes.
+    """
+    try:
+        import tree_sitter_al as tsal
+        from tree_sitter import Language, Parser
+    except ImportError:
+        return {"nodes": [], "edges": [], "error": "tree_sitter_al not installed"}
+
+    try:
+        language = Language(tsal.language())
+        parser = Parser(language)
+        source = path.read_bytes()
+        tree = parser.parse(source)
+        root = tree.root_node
+    except Exception as e:
+        return {"nodes": [], "edges": [], "error": str(e)}
+
+    # ── Constants (declared inside the function so the public extract.py surface stays
+    # the same — these are AL-grammar-specific and don't belong in the language config
+    # registry that drives _extract_generic). ─────────────────────────────────────
+    _OBJECT_TYPES = frozenset({
+        "codeunit_declaration", "table_declaration", "tableextension_declaration",
+        "page_declaration", "pageextension_declaration", "report_declaration",
+        "reportextension_declaration", "query_declaration", "xmlport_declaration",
+        "enum_declaration", "enumextension_declaration", "permissionset_declaration",
+        "permissionsetextension_declaration", "interface_declaration",
+        "controladdin_declaration", "dotnet_declaration", "entitlement_declaration",
+        "profile_declaration",
+    })
+    _OBJECT_KIND = {
+        "codeunit_declaration": "codeunit", "table_declaration": "table",
+        "tableextension_declaration": "tableextension", "page_declaration": "page",
+        "pageextension_declaration": "pageextension", "report_declaration": "report",
+        "reportextension_declaration": "reportextension", "query_declaration": "query",
+        "xmlport_declaration": "xmlport", "enum_declaration": "enum",
+        "enumextension_declaration": "enumextension",
+        "permissionset_declaration": "permissionset",
+        "permissionsetextension_declaration": "permissionsetextension",
+        "interface_declaration": "interface", "controladdin_declaration": "controladdin",
+        "dotnet_declaration": "dotnet", "entitlement_declaration": "entitlement",
+        "profile_declaration": "profile",
+    }
+    _PROCEDURE_TYPES = frozenset({"procedure", "trigger_declaration", "interface_procedure"})
+    _TYPE_REF_TYPES = frozenset({"object_reference_type", "record_type"})
+    _PUBLISHER_ATTRS = frozenset({
+        "BusinessEvent", "IntegrationEvent", "InternalEvent",
+        "InternalIntegrationEvent", "ExternalBusinessEvent", "GlobalTriggerEvent",
+    })
+    _HANDLER_ATTRS = frozenset({
+        "ModalPageHandler", "PageHandler", "ConfirmHandler", "MessageHandler",
+        "ReportHandler", "RequestPageHandler", "SessionSettingsHandler",
+        "StrMenuHandler", "RecallNotificationHandler", "FilterPageHandler",
+        "HyperlinkHandler", "SendNotificationHandler",
+    })
+    # Property → (relation, default_target_kind). default_target_kind=None means the
+    # kind is encoded in the value itself (object_reference_value with a leading
+    # codeunit_keyword/page_keyword/report_keyword).
+    _PROP_OBJECT_REF: dict[str, tuple[str, str | None]] = {
+        "SourceTable":      ("binds_table",     "table"),
+        "CardPageID":       ("card_page",       "page"),
+        "LookupPageID":     ("lookup_page",     "page"),
+        "DrillDownPageID":  ("drilldown_page",  "page"),
+        "RoleCenter":       ("role_center",     "page"),
+        "RunObject":        ("invokes",         None),
+        "RunPage":          ("runs_page",       "page"),
+        "SourceTableView":  ("uses",            None),
+    }
+    _PROP_OBJECT_LIST: dict[str, tuple[str, str | None]] = {
+        "IncludedPermissionSets": ("includes",      "permissionset"),
+        "Customizations":         ("customizes",    "profile"),
+        "ObjectEntitlements":     ("entitled_by",   "entitlement"),
+    }
+    _PROP_OBSOLETE = {"ObsoleteState", "ObsoleteReason", "ObsoleteTag"}
+    _PROP_FIELDCLASS = "FieldClass"
+    _FORMULA_RELATIONS = {
+        "Lookup":  "flowfield_lookup",  "Sum":     "flowfield_sum",
+        "Count":   "flowfield_count",   "Average": "flowfield_average",
+        "Min":     "flowfield_min",     "Max":     "flowfield_max",
+        "Exist":   "flowfield_exist",
+    }
+    _TRIGGER_KINDS = frozenset({
+        "OnRun", "OnInsert", "OnModify", "OnDelete", "OnRename", "OnValidate",
+        "OnLookup", "OnAfterGetRecord", "OnAfterGetCurrRecord", "OnPreDataItem",
+        "OnPostDataItem", "OnQueryClosePage", "OnOpenPage", "OnClosePage",
+        "OnAction", "OnInitReport", "OnPreReport", "OnPostReport", "OnDrillDown",
+        "OnAssistEdit", "OnNextRecord", "OnNewRecord", "OnDeleteRecord",
+        "OnFindRecord", "OnInsertRecord", "OnModifyRecord", "OnAfterValidate",
+        "OnBeforeValidate",
+    })
+    _RUN_TYPES = {"Codeunit": "codeunit", "Page": "page", "Report": "report",
+                  "XmlPort": "xmlport", "Query": "query"}
+    _BIND_FN_NAMES = frozenset({"BindSubscription", "UnbindSubscription"})
+    _RATIONALE_PREFIXES = ("// NOTE:", "// IMPORTANT:", "// HACK:", "// WHY:",
+                            "// RATIONALE:", "// TODO:", "// FIXME:")
+
+    # ── Setup ─────────────────────────────────────────────────────────────────
+    stem = _file_stem(path)
+    str_path = str(path)
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    seen_ids: set[str] = set()
+    function_bodies: list[tuple[str, object, dict]] = []  # (caller_nid, body_node, ctx)
+    # (kind, id) → object_nid for numeric Codeunit.Run(id) resolution within file.
+    local_object_id_map: dict[tuple[str, int], str] = {}
+    # Captured for cross-file numeric run resolution.
+    object_id_index: list[dict] = []
+    # Captured for cross-file rationale; mirrors python pass.
+    def _strip_quotes(s: str) -> str:
+        return s.strip().strip('"').strip("'")
+
+    def add_node(nid: str, label: str, line: int, **extra: Any) -> None:
+        if nid in seen_ids:
+            # Backfill optional attrs (e.g. publisher fills in the source_file that the
+            # subscriber-only placeholder didn't know).
+            for n in nodes:
+                if n["id"] != nid:
+                    continue
+                for k, v in extra.items():
+                    if v is None or v == "":
+                        continue
+                    if not n.get(k):
+                        n[k] = v
+                break
+            return
+        seen_ids.add(nid)
+        node = {"id": nid, "label": label, "file_type": "code",
+                "source_file": str_path, "source_location": f"L{line}"}
+        for k, v in extra.items():
+            if v is None or v == "":
+                continue
+            node[k] = v
+        nodes.append(node)
+
+    def add_edge(src: str, tgt: str, relation: str, line: int,
+                 confidence: str = "EXTRACTED", score: float = 1.0,
+                 **extra: Any) -> None:
+        edge = {"source": src, "target": tgt, "relation": relation,
+                "confidence": confidence, "confidence_score": score,
+                "source_file": str_path, "source_location": f"L{line}",
+                "weight": 1.0}
+        edge.update(extra)
+        edges.append(edge)
+
+    file_nid = _make_id(str(path))
+    add_node(file_nid, path.name, 1)
+
+    # ── Helpers: property reading ─────────────────────────────────────────────
+
+    def _prop_value_text(prop_node) -> tuple[str | None, object]:
+        """Return (raw_text, value_node) for a property's value."""
+        v = prop_node.child_by_field_name("value")
+        if v is None:
+            return None, None
+        return _read_text(v, source).strip(), v
+
+    def _read_object_reference_value(value_node) -> tuple[str | None, str | None]:
+        """object_reference_value e.g. `Codeunit "Foo"` → (kind, name)."""
+        kind: str | None = None
+        name: str | None = None
+        for child in value_node.children:
+            t = child.type
+            if t in ("codeunit_keyword", "page_keyword", "report_keyword",
+                     "xmlport_keyword", "query_keyword"):
+                kind = t.replace("_keyword", "")
+            elif t in ("quoted_identifier", "identifier"):
+                name = _strip_quotes(_read_text(child, source))
+        return kind, name
+
+    def _option_member_values(value_node) -> list[str]:
+        """option_member_list → list of label strings (strips quotes)."""
+        out: list[str] = []
+        for child in value_node.children:
+            if child.type != "option_member":
+                continue
+            for sub in child.children:
+                if sub.is_named:
+                    out.append(_strip_quotes(_read_text(sub, source)))
+                    break
+        return out
+
+    def _emit_object_ref(parent_nid: str, label: str, kind: str | None,
+                         relation: str, line: int) -> None:
+        if not label:
+            return
+        # Stem-free target IDs let cross-file references converge on the same node.
+        ref_nid = _make_id(kind or "obj", label) if kind else _make_id(label)
+        add_node(ref_nid, label, line, object_kind=kind)
+        add_edge(parent_nid, ref_nid, relation, line)
+
+    # ── Helpers: signature for overload disambiguation (T5) ───────────────────
+
+    def _normalise_type(type_node) -> str:
+        """Return a normalised string like `record_customer`, `codeunit_math_helper`,
+        `decimal`, `text_50`. Used to disambiguate overloaded procedures by signature."""
+        if type_node is None:
+            return "void"
+        for child in type_node.children:
+            t = child.type
+            if t == "record_type":
+                ref = child.child_by_field_name("reference")
+                name = _strip_quotes(_read_text(ref, source)) if ref else "?"
+                return "record_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+            if t == "object_reference_type":
+                kind_node = child.child_by_field_name("object_type")
+                ref = child.child_by_field_name("reference")
+                kind = _read_text(kind_node, source).lower() if kind_node else "obj"
+                name = _strip_quotes(_read_text(ref, source)) if ref else "?"
+                return f"{kind}_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+            if t == "code_type":
+                length = child.child_by_field_name("length")
+                return f"code_{_read_text(length, source)}" if length else "code"
+            if t == "text_type":
+                length = child.child_by_field_name("length")
+                return f"text_{_read_text(length, source)}" if length else "text"
+            if t == "basic_type":
+                return _read_text(child, source).lower()
+        # Fallback: normalised raw text
+        return re.sub(r"[^a-z0-9]+", "_", _read_text(type_node, source).lower()).strip("_") or "?"
+
+    def _param_signature(proc_node) -> tuple[str, int]:
+        """Return (sig_string, arity)."""
+        params = proc_node.child_by_field_name("parameter_list")
+        if params is None:
+            for c in proc_node.children:
+                if c.type == "parameter_list":
+                    params = c
+                    break
+        types: list[str] = []
+        if params is not None:
+            for c in params.children:
+                if c.type != "parameter":
+                    continue
+                tnode = c.child_by_field_name("type")
+                types.append(_normalise_type(tnode))
+        return ("__".join(types), len(types))
+
+    # ── Helpers: visibility, obsolete, attributes ─────────────────────────────
+
+    def _visibility(proc_node) -> str:
+        mod = proc_node.child_by_field_name("modifier")
+        if mod is None:
+            return "public"
+        text = _read_text(mod, source).strip().lower()
+        if "local" in text:
+            return "local"
+        if "internal" in text:
+            return "internal"
+        if "protected" in text:
+            return "protected"
+        return "public"
+
+    def _read_obsolete_props(parent_node) -> dict:
+        """Walk direct property children and collect ObsoleteState/Reason/Tag values."""
+        out: dict = {}
+        for child in parent_node.children:
+            if child.type != "property":
+                continue
+            name_node = child.child_by_field_name("name")
+            if name_node is None:
+                continue
+            pname = _read_text(name_node, source).strip()
+            if pname not in _PROP_OBSOLETE:
+                continue
+            text, _ = _prop_value_text(child)
+            out[pname] = _strip_quotes(text or "")
+        return out
+
+    def _attribute_info(attr_item) -> dict | None:
+        content = attr_item.child_by_field_name("attribute")
+        if content is None:
+            return None
+        name_node = content.child_by_field_name("name")
+        if name_node is None:
+            return None
+        attr_name = _read_text(name_node, source).strip()
+        args = content.child_by_field_name("arguments")
+        return {"name": attr_name, "args_node": args}
+
+    def _parse_event_attribute(attr_info) -> dict | None:
+        if attr_info is None:
+            return None
+        name = attr_info["name"]
+        if name in _PUBLISHER_ATTRS:
+            return {"kind": "publisher", "attr_name": name}
+        if name != "EventSubscriber":
+            return None
+        args_node = attr_info["args_node"]
+        if args_node is None:
+            return None
+        target_kind: str | None = None
+        target_obj: str | None = None
+        event_name: str | None = None
+        element_name: str | None = None
+        for arg_list in args_node.children:
+            if arg_list.type != "attribute_argument_list":
+                continue
+            string_args: list[str] = []
+            for arg in arg_list.children:
+                t = arg.type
+                if t == "database_reference":
+                    kw = arg.child_by_field_name("keyword")
+                    if kw is not None:
+                        kw_text = _read_text(kw, source).strip().lower()
+                        # 'Database' marker means a table reference; otherwise it's
+                        # the object kind keyword (Codeunit / Page / Report).
+                        target_kind = "table" if kw_text == "database" else kw_text
+                    tname = arg.child_by_field_name("table_name")
+                    if tname is not None:
+                        target_obj = _strip_quotes(_read_text(tname, source))
+                elif t == "string_literal":
+                    string_args.append(_strip_quotes(_read_text(arg, source)))
+            if string_args:
+                event_name = string_args[0]
+                if len(string_args) > 1:
+                    element_name = string_args[1] or None
+        if not target_obj or not event_name:
+            return None
+        return {"kind": "subscriber", "target_kind": target_kind or "codeunit",
+                "target_obj": target_obj, "event_name": event_name,
+                "element_name": element_name}
+
+    def _parse_handler_functions(attr_info) -> list[str]:
+        if attr_info is None or attr_info["name"] != "HandlerFunctions":
+            return []
+        args_node = attr_info["args_node"]
+        if args_node is None:
+            return []
+        # HandlerFunctions takes a single string arg: 'Handler1,Handler2'
+        for arg_list in args_node.children:
+            if arg_list.type != "attribute_argument_list":
+                continue
+            for arg in arg_list.children:
+                if arg.type == "string_literal":
+                    raw = _strip_quotes(_read_text(arg, source))
+                    return [name.strip() for name in raw.split(",") if name.strip()]
+        return []
+
+    def _event_node_id(target_kind: str | None, target_obj: str,
+                       event_name: str, element_name: str | None) -> str:
+        """Stem-free canonical event ID. ObjectType + element_name prevent collisions
+        between same-named events on different object kinds or different fields."""
+        parts = ["event", target_kind or "obj", target_obj, event_name]
+        if element_name:
+            parts.append(element_name)
+        return _make_id(*parts)
+
+    def _event_label(target_kind: str | None, target_obj: str,
+                     event_name: str, element_name: str | None) -> str:
+        prefix = (target_kind.capitalize() + "::") if target_kind else ""
+        suffix = f" [{element_name}]" if element_name else ""
+        return f"{prefix}{target_obj}::{event_name}{suffix}"
+
+    # ── Helpers: TableRelation traversal (T2) ─────────────────────────────────
+
+    def _walk_simple_table_relations(node, sink: list[str]) -> None:
+        """Recursively collect simple_table_relation.table identifiers from any
+        table_relation_expression / if_table_relation tree."""
+        if node.type == "simple_table_relation":
+            tn = node.child_by_field_name("table")
+            if tn is not None:
+                sink.append(_strip_quotes(_read_text(tn, source)))
+            return
+        for c in node.children:
+            _walk_simple_table_relations(c, sink)
+
+    # ── Helpers: CalcFormula / aggregate_formula / lookup_formula (T3) ────────
+
+    def _calc_field_target(formula_node) -> tuple[str | None, str | None]:
+        """Return (table_name, field_name) from a calc_field_reference target."""
+        target = formula_node.child_by_field_name("target")
+        if target is None:
+            return None, None
+        # calc_field_reference children are quoted_identifiers: [Table] or [Table, Field]
+        idents = [c for c in target.children if c.type == "quoted_identifier"]
+        if not idents:
+            return None, None
+        if len(idents) == 1:
+            return _strip_quotes(_read_text(idents[0], source)), None
+        return (_strip_quotes(_read_text(idents[0], source)),
+                _strip_quotes(_read_text(idents[1], source)))
+
+    def _calc_where_field_refs(formula_node) -> list[str]:
+        """Return field names referenced inside the WHERE clause (filter columns)."""
+        refs: list[str] = []
+        for c in formula_node.children:
+            if c.type != "where_clause":
+                continue
+            stack = [c]
+            while stack:
+                n = stack.pop()
+                if n.type == "where_condition":
+                    f = n.child_by_field_name("field")
+                    if f is not None:
+                        refs.append(_strip_quotes(_read_text(f, source)))
+                stack.extend(n.children)
+        return refs
+
+    # ── Property dispatch ─────────────────────────────────────────────────────
+
+    def _handle_object_property(prop_node, parent_nid: str, parent_obj_kind: str,
+                                 obj_attrs: dict) -> None:
+        name_node = prop_node.child_by_field_name("name")
+        if name_node is None:
+            return
+        pname = _read_text(name_node, source).strip()
+        line = prop_node.start_point[0] + 1
+        text, value_node = _prop_value_text(prop_node)
+
+        # Object reference properties (single value)
+        if pname in _PROP_OBJECT_REF:
+            relation, default_kind = _PROP_OBJECT_REF[pname]
+            if value_node is not None and value_node.type == "object_reference_value":
+                kind, label = _read_object_reference_value(value_node)
+                _emit_object_ref(parent_nid, label or "", kind or default_kind,
+                                 relation, line)
+            elif text:
+                _emit_object_ref(parent_nid, _strip_quotes(text), default_kind,
+                                 relation, line)
+            return
+
+        # Object list properties
+        if pname in _PROP_OBJECT_LIST:
+            relation, default_kind = _PROP_OBJECT_LIST[pname]
+            if value_node is None:
+                return
+            for label in _option_member_values(value_node):
+                _emit_object_ref(parent_nid, label, default_kind, relation, line)
+            return
+
+        # Permissions (tabledata_permission_list) — emit per-entry edges
+        if pname == "Permissions" and value_node is not None and value_node.type == "tabledata_permission_list":
+            for entry in value_node.children:
+                if entry.type != "tabledata_permission":
+                    continue
+                perm_node = entry.child_by_field_name("permission")
+                tname = entry.child_by_field_name("table_name")
+                if tname is None:
+                    continue
+                target_label = _strip_quotes(_read_text(tname, source))
+                # Determine target kind by looking for a leading object-type keyword.
+                kind = "table"
+                for c in entry.children:
+                    if c.type in ("codeunit_keyword", "page_keyword", "report_keyword",
+                                   "xmlport_keyword", "query_keyword"):
+                        kind = c.type.replace("_keyword", "")
+                        break
+                perm_text = _strip_quotes(_read_text(perm_node, source)) if perm_node else ""
+                _emit_object_ref(parent_nid, target_label, kind,
+                                 "grants_permission", entry.start_point[0] + 1)
+                # Decorate the most recent edge with permission letters
+                if edges and edges[-1]["source"] == parent_nid:
+                    edges[-1]["permission"] = perm_text
+            return
+
+        # Subtype = Test → mark codeunit as test_codeunit
+        if pname == "Subtype" and text and parent_obj_kind == "codeunit":
+            obj_attrs["subtype"] = _strip_quotes(text).lower()
+            if obj_attrs["subtype"] == "test":
+                obj_attrs["test_codeunit"] = True
+            return
+
+        # Access modifier
+        if pname == "Access" and text:
+            obj_attrs["access"] = _strip_quotes(text).lower()
+            return
+
+        # Obsolete metadata is collected separately in _read_obsolete_props (already
+        # baked into obj_attrs when the object node is added).
+
+        # ControlAddin Scripts / StyleSheets / *Script (T18) — strings are external
+        # resource references. We emit external_resource edges to a node identified by
+        # the path string.
+        if (parent_obj_kind == "controladdin"
+                and pname in {"Scripts", "StyleSheets", "StartupScript", "RecreateScript",
+                               "RefreshScript", "Images", "Fonts"}):
+            paths: list[str] = []
+            if value_node is not None:
+                if value_node.type == "option_member_list":
+                    paths = _option_member_values(value_node)
+                elif value_node.type == "string_literal":
+                    paths = [_strip_quotes(_read_text(value_node, source))]
+            for p in paths:
+                if not p:
+                    continue
+                tgt_nid = _make_id("resource", p)
+                add_node(tgt_nid, p, line, file_type="resource")
+                add_edge(parent_nid, tgt_nid, "external_resource", line)
+            return
+
+        # Implements clauses are children of the object, not properties — handled
+        # in _handle_object_declaration.
+
+    # ── Implements clause (T1) ────────────────────────────────────────────────
+
+    def _handle_implements_clauses(obj_node, parent_nid: str, line: int) -> None:
+        """`codeunit X implements "IFoo", "IBar"` — emit one edge per interface."""
+        for child in obj_node.children:
+            if child.type != "implements_clause":
+                continue
+            for sub in child.children:
+                if sub.type == "quoted_identifier":
+                    iface = _strip_quotes(_read_text(sub, source))
+                    iface_nid = _make_id("interface", iface)
+                    add_node(iface_nid, iface, sub.start_point[0] + 1, object_kind="interface")
+                    add_edge(parent_nid, iface_nid, "implements", sub.start_point[0] + 1)
+
+    # ── Field handler (T2 + T3 + T6 + T12) ────────────────────────────────────
+
+    def _handle_field_declaration(fld_node, table_nid: str, table_label: str) -> None:
+        name_node = fld_node.child_by_field_name("name")
+        id_node = fld_node.child_by_field_name("id")
+        type_node = fld_node.child_by_field_name("type")
+        if name_node is None:
+            return
+        fname = _strip_quotes(_read_text(name_node, source))
+        fid = _read_text(id_node, source) if id_node is not None else ""
+        line = fld_node.start_point[0] + 1
+        fnid = _make_id("field", table_label, fname)
+        obsolete = _read_obsolete_props(fld_node)
+        attrs: dict = {"object_kind": "field", "field_id": fid}
+        if obsolete:
+            attrs["obsolete"] = obsolete.get("ObsoleteState", "Pending").lower()
+            if obsolete.get("ObsoleteReason"):
+                attrs["obsolete_reason"] = obsolete["ObsoleteReason"]
+            if obsolete.get("ObsoleteTag"):
+                attrs["obsolete_tag"] = obsolete["ObsoleteTag"]
+        add_node(fnid, fname, line, **attrs)
+        add_edge(table_nid, fnid, "has_field", line)
+
+        # Field type → uses edge (Enum, Record types)
+        if type_node is not None:
+            for tc in type_node.children:
+                if tc.type == "object_reference_type":
+                    kind_node = tc.child_by_field_name("object_type")
+                    ref = tc.child_by_field_name("reference")
+                    if ref is not None:
+                        ref_label = _strip_quotes(_read_text(ref, source))
+                        ref_kind = _read_text(kind_node, source).lower() if kind_node else None
+                        _emit_object_ref(fnid, ref_label, ref_kind, "field_type", line)
+
+        # Walk properties on the field
+        for child in fld_node.children:
+            if child.type == "property":
+                _handle_field_property(child, fnid, table_nid)
+            elif child.type == "trigger_declaration":
+                _handle_procedure(child, table_nid, table_label, table_obj=True)
+
+    def _handle_field_property(prop_node, field_nid: str, table_nid: str) -> None:
+        name_node = prop_node.child_by_field_name("name")
+        if name_node is None:
+            return
+        pname = _read_text(name_node, source).strip()
+        line = prop_node.start_point[0] + 1
+        _, value_node = _prop_value_text(prop_node)
+
+        # TableRelation = Customer | "Customer" | IF (...) THEN ELSE ...
+        if pname == "TableRelation" and value_node is not None:
+            tables: list[str] = []
+            if value_node.type in ("identifier", "quoted_identifier"):
+                tables.append(_strip_quotes(_read_text(value_node, source)))
+            else:
+                _walk_simple_table_relations(value_node, tables)
+            for t in tables:
+                _emit_object_ref(field_nid, t, "table", "references", line)
+            return
+
+        # CalcFormula = Lookup/Sum/Count/.../Exist
+        if pname == "CalcFormula" and value_node is not None:
+            formula = None
+            if value_node.type in ("aggregate_formula", "lookup_formula"):
+                formula = value_node
+            else:
+                for c in value_node.children:
+                    if c.type in ("aggregate_formula", "lookup_formula"):
+                        formula = c
+                        break
+            if formula is not None:
+                if formula.type == "lookup_formula":
+                    relation = _FORMULA_RELATIONS["Lookup"]
+                else:
+                    func_node = formula.child_by_field_name("function")
+                    fn_name = _read_text(func_node, source).strip() if func_node is not None else ""
+                    relation = _FORMULA_RELATIONS.get(fn_name, "flowfield_lookup")
+                tbl, fld = _calc_field_target(formula)
+                if tbl:
+                    _emit_object_ref(field_nid, tbl, "table", relation, line)
+                if fld and tbl:
+                    src_field_nid = _make_id("field", tbl, fld)
+                    add_node(src_field_nid, fld, line, object_kind="field")
+                    add_edge(field_nid, src_field_nid, "flowfield_field", line)
+                # Filter columns referenced in WHERE clause
+                for filter_field in _calc_where_field_refs(formula):
+                    # Filter fields belong to this field's enclosing table; use
+                    # table_nid as anchor for the lookup edge.
+                    tgt_nid = _make_id("field", tbl or "", filter_field) if tbl else _make_id("field", filter_field)
+                    add_node(tgt_nid, filter_field, line, object_kind="field")
+                    add_edge(field_nid, tgt_nid, "filters_by", line)
+            return
+
+        # FieldClass = FlowField | Normal | FlowFilter — informational attr
+        if pname == _PROP_FIELDCLASS:
+            for n in nodes:
+                if n["id"] == field_nid:
+                    n["field_class"] = _strip_quotes(_read_text(value_node, source) if value_node else "")
+                    break
+            return
+
+    # ── Procedure / trigger handler (T5 + T6 + T7 + T9 + T10 + T11 + T12) ─────
+
+    def _handle_procedure(proc_node, parent_nid: str, parent_label: str, *,
+                           table_obj: bool = False, attrs: list[dict] | None = None,
+                           handler_functions: list[str] | None = None) -> None:
+        name_node = proc_node.child_by_field_name("name")
+        if name_node is None:
+            return
+        func_name = _read_text(name_node, source)
+        line = proc_node.start_point[0] + 1
+        sig, arity = _param_signature(proc_node)
+        is_trigger = proc_node.type == "trigger_declaration"
+        is_interface = proc_node.type == "interface_procedure"
+
+        # Build NID with signature for overload disambiguation
+        nid_parts = [parent_nid, func_name]
+        if sig:
+            nid_parts.append(sig)
+        func_nid = _make_id(*nid_parts)
+        # Human label keeps overload arity visible
+        arity_marker = f"({arity})" if arity else "()"
+        label = f".{func_name}{arity_marker}" if parent_nid != file_nid else f"{func_name}{arity_marker}"
+
+        # Visibility, obsolete, attribute-derived flags
+        visibility = "public" if is_trigger or is_interface else _visibility(proc_node)
+        node_attrs: dict[str, Any] = {
+            "object_kind": "trigger" if is_trigger else ("interface_procedure" if is_interface else "procedure"),
+            "visibility": visibility,
+            "arity": arity,
+            "signature": sig,
+        }
+        if is_trigger:
+            kind = func_name
+            node_attrs["trigger_kind"] = kind
+            if kind not in _TRIGGER_KINDS:
+                node_attrs["trigger_kind_known"] = False
+        # Obsolete via [Obsolete] attribute
+        for ai in attrs or []:
+            an = ai["name"]
+            if an == "Obsolete":
+                node_attrs["obsolete"] = True
+                # Try to read positional args
+                args_node = ai["args_node"]
+                if args_node is not None:
+                    strs: list[str] = []
+                    for al_ in args_node.children:
+                        if al_.type != "attribute_argument_list":
+                            continue
+                        for a in al_.children:
+                            if a.type == "string_literal":
+                                strs.append(_strip_quotes(_read_text(a, source)))
+                    if strs:
+                        node_attrs["obsolete_reason"] = strs[0]
+                    if len(strs) > 1:
+                        node_attrs["obsolete_tag"] = strs[1]
+            elif an == "Test":
+                node_attrs["test_method"] = True
+            elif an in _HANDLER_ATTRS:
+                node_attrs["handler_kind"] = an
+            elif an in ("NonDebuggable", "TryFunction"):
+                node_attrs[an.lower()] = True
+
+        add_node(func_nid, label, line, **node_attrs)
+        add_edge(parent_nid, func_nid, "trigger" if is_trigger else "method", line,
+                 visibility=visibility)
+
+        # HandlerFunctions → uses_handler edges (resolved later in the calls pass).
+
+        # Event semantics — pulled from preceding attribute_items
+        for ai in attrs or []:
+            ev = _parse_event_attribute(ai)
+            if ev is None:
+                continue
+            if ev["kind"] == "subscriber":
+                ev_nid = _event_node_id(ev["target_kind"], ev["target_obj"],
+                                         ev["event_name"], ev.get("element_name"))
+                ev_label = _event_label(ev["target_kind"], ev["target_obj"],
+                                          ev["event_name"], ev.get("element_name"))
+                # Placeholder: omit source_file so a publisher in another file can fill it in
+                if ev_nid not in seen_ids:
+                    seen_ids.add(ev_nid)
+                    nodes.append({"id": ev_nid, "label": ev_label, "file_type": "code",
+                                   "source_file": "", "source_location": "",
+                                   "object_kind": "event"})
+                add_edge(func_nid, ev_nid, "subscribes_to", line,
+                         element_name=ev.get("element_name") or "")
+            elif ev["kind"] == "publisher":
+                # Publisher's event is canonically (this object's kind, this object's name, proc name)
+                ev_nid = _event_node_id(_OBJECT_KIND_LOOKUP_BY_NID.get(parent_nid),
+                                         parent_label, func_name, None)
+                ev_label = _event_label(_OBJECT_KIND_LOOKUP_BY_NID.get(parent_nid),
+                                          parent_label, func_name, None)
+                add_node(ev_nid, ev_label, line, object_kind="event",
+                         publisher_kind=ev["attr_name"])
+                add_edge(func_nid, ev_nid, "publishes", line, publisher_kind=ev["attr_name"])
+
+        # Parameter and return-type uses (T6)
+        params = proc_node.child_by_field_name("parameter_list")
+        if params is None:
+            for c in proc_node.children:
+                if c.type == "parameter_list":
+                    params = c
+                    break
+        if params is not None:
+            for c in params.children:
+                if c.type != "parameter":
+                    continue
+                tnode = c.child_by_field_name("type")
+                if tnode is not None:
+                    _emit_type_uses(tnode, func_nid, c.start_point[0] + 1)
+        ret_type = proc_node.child_by_field_name("return_type")
+        if ret_type is not None:
+            _emit_type_uses(ret_type, func_nid, line)
+
+        # Procedure-local var section
+        for c in proc_node.children:
+            if c.type == "var_section":
+                for vd in c.children:
+                    if vd.type != "variable_declaration":
+                        continue
+                    tnode = vd.child_by_field_name("type")
+                    if tnode is not None:
+                        _emit_type_uses(tnode, func_nid, vd.start_point[0] + 1)
+
+        # Defer call-graph walk
+        body = None
+        for c in proc_node.children:
+            if c.type == "code_block":
+                body = c
+                break
+        ctx = {"handler_functions": list(handler_functions or [])}
+        if body is not None:
+            function_bodies.append((func_nid, body, ctx))
+
+    def _emit_type_uses(type_spec, anchor_nid: str, line: int) -> None:
+        """Walk type_specification and emit uses edges for object_reference_type / record_type."""
+        for c in type_spec.children:
+            if c.type == "record_type":
+                ref = c.child_by_field_name("reference")
+                if ref is not None:
+                    label = _strip_quotes(_read_text(ref, source))
+                    _emit_object_ref(anchor_nid, label, "table", "uses", line)
+            elif c.type == "object_reference_type":
+                kind_node = c.child_by_field_name("object_type")
+                ref = c.child_by_field_name("reference")
+                if ref is not None:
+                    label = _strip_quotes(_read_text(ref, source))
+                    kind = _read_text(kind_node, source).lower() if kind_node else None
+                    _emit_object_ref(anchor_nid, label, kind, "uses", line)
+
+    # Maintain a parent_nid → object_kind lookup so the publisher branch can label
+    # the event node correctly (codeunit/table/page/...).
+    _OBJECT_KIND_LOOKUP_BY_NID: dict[str, str] = {}
+
+    # ── Object handler (T1 + T8 + T11 + T12 + T16 + T17 + T18) ────────────────
+
+    def _handle_object_declaration(obj_node) -> None:
+        name_node = obj_node.child_by_field_name("object_name")
+        if name_node is None:
+            for child in obj_node.children:
+                if child.type in ("quoted_identifier", "identifier"):
+                    name_node = child
+                    break
+        if name_node is None:
+            return
+        obj_kind = _OBJECT_KIND.get(obj_node.type, "object")
+        obj_label = _strip_quotes(_read_text(name_node, source))
+        line = obj_node.start_point[0] + 1
+        obj_nid = _make_id(stem, obj_label)
+
+        # Populate node attrs (object_kind, obsolete, access, subtype, object_id)
+        obj_attrs: dict[str, Any] = {"object_kind": obj_kind}
+        id_node = obj_node.child_by_field_name("object_id")
+        if id_node is not None:
+            try:
+                obj_id_int = int(_read_text(id_node, source))
+                obj_attrs["object_id"] = obj_id_int
+                local_object_id_map[(obj_kind, obj_id_int)] = obj_nid
+                object_id_index.append({"kind": obj_kind, "id": obj_id_int, "nid": obj_nid})
+            except ValueError:
+                pass
+        obs = _read_obsolete_props(obj_node)
+        if obs:
+            obj_attrs["obsolete"] = obs.get("ObsoleteState", "Pending").lower()
+            if obs.get("ObsoleteReason"):
+                obj_attrs["obsolete_reason"] = obs["ObsoleteReason"]
+            if obs.get("ObsoleteTag"):
+                obj_attrs["obsolete_tag"] = obs["ObsoleteTag"]
+
+        add_node(obj_nid, obj_label, line, **obj_attrs)
+        _OBJECT_KIND_LOOKUP_BY_NID[obj_nid] = obj_kind
+        add_edge(file_nid, obj_nid, "contains", line)
+
+        # Extension base_object → extends
+        base_node = obj_node.child_by_field_name("base_object")
+        if base_node is not None:
+            base_label = _strip_quotes(_read_text(base_node, source))
+            base_kind = obj_kind.replace("extension", "") if obj_kind.endswith("extension") else None
+            base_nid = _make_id(base_kind or obj_kind, base_label) if base_kind else _make_id(stem, base_label)
+            add_node(base_nid, base_label, line, object_kind=base_kind)
+            add_edge(obj_nid, base_nid, "extends", line)
+
+        # Implements clauses
+        _handle_implements_clauses(obj_node, obj_nid, line)
+
+        # Walk children — paired-attribute logic for procedures
+        pending_attrs: list[dict] = []
+        pending_handler_funcs: list[str] = []
+        for child in obj_node.children:
+            ct = child.type
+
+            if ct == "attribute_item":
+                ai = _attribute_info(child)
+                if ai is not None:
+                    pending_attrs.append(ai)
+                    pending_handler_funcs.extend(_parse_handler_functions(ai))
+                continue
+
+            if ct in _PROCEDURE_TYPES:
+                _handle_procedure(child, obj_nid, obj_label,
+                                   attrs=pending_attrs,
+                                   handler_functions=pending_handler_funcs)
+                pending_attrs = []
+                pending_handler_funcs = []
+                continue
+
+            # Not an attribute or procedure — flush pending
+            pending_attrs = []
+            pending_handler_funcs = []
+
+            if ct == "property":
+                _handle_object_property(child, obj_nid, obj_kind, obj_attrs)
+                # Some properties update obj_attrs in-place; backfill on the node.
+                for n in nodes:
+                    if n["id"] == obj_nid:
+                        for k in ("subtype", "access", "test_codeunit"):
+                            if k in obj_attrs and k not in n:
+                                n[k] = obj_attrs[k]
+                        break
+                continue
+
+            if ct == "fields_section":
+                for f in child.children:
+                    if f.type == "field_declaration":
+                        _handle_field_declaration(f, obj_nid, obj_label)
+                continue
+
+            if ct == "var_section":
+                # Codeunit-level vars: type uses anchor on the object
+                for vd in child.children:
+                    if vd.type != "variable_declaration":
+                        continue
+                    tnode = vd.child_by_field_name("type")
+                    if tnode is not None:
+                        _emit_type_uses(tnode, obj_nid, vd.start_point[0] + 1)
+                continue
+
+            if ct == "enum_value_declaration":
+                _handle_enum_value(child, obj_nid, obj_label)
+                continue
+
+            if ct == "dataset_section":
+                _handle_report_dataset(child, obj_nid, obj_label)
+                continue
+
+            if ct == "elements_section":
+                _handle_query_elements(child, obj_nid, obj_label)
+                continue
+
+            if ct == "schema_section":
+                _handle_xmlport_schema(child, obj_nid, obj_label)
+                continue
+
+            if ct == "rendering_section":
+                _handle_rendering_section(child, obj_nid)
+                continue
+
+            if ct == "layout_section":
+                _handle_page_layout(child, obj_nid, obj_label)
+                continue
+
+            if ct == "actions_section":
+                _handle_page_actions(child, obj_nid, obj_label, "action_root")
+                continue
+
+            if ct == "keys_section":
+                # keys reference fields by name — useful but lower priority
+                continue
+
+    # ── Enum value child nodes (T14) ──────────────────────────────────────────
+
+    def _handle_enum_value(node, parent_nid: str, parent_label: str) -> None:
+        name_node = node.child_by_field_name("value_name")
+        id_node = node.child_by_field_name("value_id")
+        if name_node is None:
+            return
+        vname = _strip_quotes(_read_text(name_node, source))
+        line = node.start_point[0] + 1
+        vnid = _make_id("enum_value", parent_label, vname)
+        attrs: dict[str, Any] = {"object_kind": "enum_value"}
+        if id_node is not None:
+            try:
+                attrs["value_id"] = int(_read_text(id_node, source))
+            except ValueError:
+                pass
+        obs = _read_obsolete_props(node)
+        if obs:
+            attrs["obsolete"] = obs.get("ObsoleteState", "Pending").lower()
+            if obs.get("ObsoleteReason"):
+                attrs["obsolete_reason"] = obs["ObsoleteReason"]
+        add_node(vnid, vname, line, **attrs)
+        add_edge(parent_nid, vnid, "member_of", line)
+
+    # ── Report / Query / XmlPort dataitems (T4) ───────────────────────────────
+
+    def _handle_report_dataset(section_node, report_nid: str, report_label: str) -> None:
+        for c in section_node.children:
+            if c.type == "report_dataitem":
+                _handle_report_dataitem(c, report_nid, report_label)
+
+    def _handle_report_dataitem(di_node, parent_nid: str, report_label: str) -> None:
+        name_node = di_node.child_by_field_name("name")
+        table_node = di_node.child_by_field_name("table_name")
+        line = di_node.start_point[0] + 1
+        di_label = _read_text(name_node, source) if name_node else ""
+        table_label = _strip_quotes(_read_text(table_node, source)) if table_node else ""
+        if not di_label:
+            return
+        di_nid = _make_id("dataitem", report_label, di_label)
+        add_node(di_nid, di_label, line, object_kind="report_dataitem")
+        add_edge(parent_nid, di_nid, "data_item", line)
+        if table_label:
+            _emit_object_ref(di_nid, table_label, "table", "selects_from", line)
+        for c in di_node.children:
+            if c.type == "report_column":
+                _handle_report_column(c, di_nid, table_label)
+            elif c.type == "report_dataitem":
+                _handle_report_dataitem(c, di_nid, report_label)
+
+    def _handle_report_column(col_node, di_nid: str, table_label: str) -> None:
+        name_node = col_node.child_by_field_name("name")
+        src_node = col_node.child_by_field_name("source")
+        line = col_node.start_point[0] + 1
+        col_label = _read_text(name_node, source) if name_node else ""
+        src_label = _strip_quotes(_read_text(src_node, source)) if src_node else ""
+        if not col_label:
+            return
+        col_nid = _make_id("column", di_nid, col_label)
+        add_node(col_nid, col_label, line, object_kind="report_column")
+        add_edge(di_nid, col_nid, "has_column", line)
+        if src_label and table_label:
+            field_nid = _make_id("field", table_label, src_label)
+            add_node(field_nid, src_label, line, object_kind="field")
+            add_edge(col_nid, field_nid, "binds_field", line)
+
+    def _handle_query_elements(section_node, query_nid: str, query_label: str) -> None:
+        for c in section_node.children:
+            if c.type == "query_dataitem":
+                _handle_query_dataitem(c, query_nid, query_label)
+
+    def _handle_query_dataitem(di_node, parent_nid: str, query_label: str) -> None:
+        name_node = di_node.child_by_field_name("name")
+        table_node = di_node.child_by_field_name("table_name")
+        line = di_node.start_point[0] + 1
+        di_label = _read_text(name_node, source) if name_node else ""
+        table_label = _strip_quotes(_read_text(table_node, source)) if table_node else ""
+        if not di_label:
+            return
+        di_nid = _make_id("query_dataitem", query_label, di_label)
+        add_node(di_nid, di_label, line, object_kind="query_dataitem")
+        add_edge(parent_nid, di_nid, "data_item", line)
+        if table_label:
+            _emit_object_ref(di_nid, table_label, "table", "selects_from", line)
+        for c in di_node.children:
+            if c.type == "query_column":
+                name_node = c.child_by_field_name("name")
+                fld_node = c.child_by_field_name("field_name")
+                line2 = c.start_point[0] + 1
+                col_label = _read_text(name_node, source) if name_node else ""
+                src_label = _strip_quotes(_read_text(fld_node, source)) if fld_node else ""
+                if col_label:
+                    col_nid = _make_id("query_column", di_nid, col_label)
+                    add_node(col_nid, col_label, line2, object_kind="query_column")
+                    add_edge(di_nid, col_nid, "has_column", line2)
+                    if src_label and table_label:
+                        field_nid = _make_id("field", table_label, src_label)
+                        add_node(field_nid, src_label, line2, object_kind="field")
+                        add_edge(col_nid, field_nid, "binds_field", line2)
+            elif c.type == "query_dataitem":
+                _handle_query_dataitem(c, di_nid, query_label)
+
+    def _handle_xmlport_schema(section_node, xmlport_nid: str, xmlport_label: str) -> None:
+        def _walk(elem, parent_nid: str):
+            if elem.type != "xmlport_element":
+                for c in elem.children:
+                    _walk(c, parent_nid)
+                return
+            name_node = elem.child_by_field_name("name")
+            src_node = elem.child_by_field_name("source")
+            line = elem.start_point[0] + 1
+            label = _read_text(name_node, source) if name_node else ""
+            if not label:
+                return
+            elem_nid = _make_id("xmlport_elem", xmlport_label, label)
+            add_node(elem_nid, label, line, object_kind="xmlport_element")
+            add_edge(parent_nid, elem_nid, "schema_child", line)
+            if src_node is not None:
+                src_text = _read_text(src_node, source)
+                if "." not in src_text:
+                    # tableelement source: bare table name
+                    table_label = _strip_quotes(src_text)
+                    if table_label:
+                        _emit_object_ref(elem_nid, table_label, "table", "selects_from", line)
+            for c in elem.children:
+                _walk(c, elem_nid)
+
+        for c in section_node.children:
+            _walk(c, xmlport_nid)
+
+    def _handle_rendering_section(section_node, report_nid: str) -> None:
+        for c in section_node.children:
+            if c.type != "rendering_layout":
+                continue
+            name_node = c.child_by_field_name("name")
+            line = c.start_point[0] + 1
+            layout_label = _strip_quotes(_read_text(name_node, source)) if name_node else ""
+            if not layout_label:
+                continue
+            layout_nid = _make_id("layout", layout_label)
+            add_node(layout_nid, layout_label, line, object_kind="report_layout")
+            add_edge(report_nid, layout_nid, "renders_with", line)
+            # LayoutFile = './x.rdlc' → external_resource
+            for p in c.children:
+                if p.type != "property":
+                    continue
+                pn = p.child_by_field_name("name")
+                if pn is None or _read_text(pn, source).strip() != "LayoutFile":
+                    continue
+                _, vn = _prop_value_text(p)
+                if vn is not None and vn.type == "string_literal":
+                    rpath = _strip_quotes(_read_text(vn, source))
+                    if rpath:
+                        rnid = _make_id("resource", rpath)
+                        add_node(rnid, rpath, line, file_type="resource")
+                        add_edge(layout_nid, rnid, "external_resource", line)
+
+    # ── Page layout / actions (T1 + T20) ──────────────────────────────────────
+
+    def _handle_page_layout(layout_node, page_nid: str, page_label: str) -> None:
+        # area_section / addafter_modification — emit hierarchy, walk part_section
+        def _walk(node, parent_nid: str, container_kind: str | None) -> None:
+            t = node.type
+            if t == "part_section":
+                name_node = node.child_by_field_name("name")
+                src_node = node.child_by_field_name("source")
+                line = node.start_point[0] + 1
+                label = _strip_quotes(_read_text(name_node, source)) if name_node else ""
+                src_label = _strip_quotes(_read_text(src_node, source)) if src_node else ""
+                if label:
+                    pnid = _make_id("part", page_label, label)
+                    add_node(pnid, label, line, object_kind="page_part")
+                    add_edge(parent_nid, pnid, "contains_part", line)
+                    if src_label:
+                        _emit_object_ref(pnid, src_label, "page", "embeds_page", line)
+                for c in node.children:
+                    _walk(c, parent_nid, container_kind)
+                return
+            if t in ("area_section", "group_section"):
+                name_node = node.child_by_field_name("name")
+                line = node.start_point[0] + 1
+                label = _read_text(name_node, source).strip("()") if name_node else t.split("_")[0]
+                # area_section often has no name field — derive from first identifier child
+                if not label:
+                    for c in node.children:
+                        if c.type == "identifier":
+                            label = _read_text(c, source)
+                            break
+                cnid = _make_id("layout", page_label, t, label or "")
+                add_node(cnid, label or t, line, object_kind=t.replace("_section", ""))
+                add_edge(parent_nid, cnid, "layout_child", line)
+                for c in node.children:
+                    _walk(c, cnid, t)
+                return
+            for c in node.children:
+                _walk(c, parent_nid, container_kind)
+        for c in layout_node.children:
+            _walk(c, page_nid, None)
+
+    def _handle_page_actions(actions_node, page_nid: str, page_label: str, _root_marker: str) -> None:
+        def _walk(node, parent_nid: str) -> None:
+            t = node.type
+            if t == "action_declaration":
+                name_node = node.child_by_field_name("name")
+                line = node.start_point[0] + 1
+                label = _read_text(name_node, source).strip() if name_node else ""
+                label = _strip_quotes(label)
+                if not label:
+                    return
+                anid = _make_id("action", page_label, label)
+                add_node(anid, label, line, object_kind="page_action")
+                add_edge(parent_nid, anid, "has_action", line)
+                # Walk action properties (RunObject, etc.) and inner triggers
+                for c in node.children:
+                    if c.type == "property":
+                        _handle_object_property(c, anid, "page_action", {})
+                    elif c.type == "trigger_declaration":
+                        _handle_procedure(c, anid, label)
+                return
+            if t in ("action_area_section", "action_group_section"):
+                name_node = node.child_by_field_name("name")
+                line = node.start_point[0] + 1
+                label = _strip_quotes(_read_text(name_node, source)) if name_node else t.split("_")[0]
+                if not label:
+                    for c in node.children:
+                        if c.type == "identifier":
+                            label = _read_text(c, source)
+                            break
+                cnid = _make_id("actions", page_label, t, label or "")
+                add_node(cnid, label or t, line, object_kind=t.replace("_section", ""))
+                add_edge(parent_nid, cnid, "actions_child", line)
+                for c in node.children:
+                    _walk(c, cnid)
+                return
+            for c in node.children:
+                _walk(c, parent_nid)
+        for c in actions_node.children:
+            _walk(c, page_nid)
+
+    # ── Top-level walk ────────────────────────────────────────────────────────
+
+    def walk(node):
+        t = node.type
+        if t == "using_statement":
+            ns_node = node.child_by_field_name("namespace")
+            if ns_node:
+                ns_text = _read_text(ns_node, source).strip()
+                tgt_nid = _make_id(ns_text)
+                add_node(tgt_nid, ns_text, node.start_point[0] + 1, object_kind="namespace")
+                add_edge(file_nid, tgt_nid, "imports", node.start_point[0] + 1)
+            return
+        if t in _OBJECT_TYPES:
+            _handle_object_declaration(node)
+            return
+        for c in node.children:
+            walk(c)
+
+    walk(root)
+
+    # ── Preprocessor version-gating (T21) ────────────────────────────────────
+    # Pre-walk: collect (start_line, end_line, condition_symbol) for every
+    # `#if`/`#elif`/`#else` branch. Then tag every node/edge whose source_location
+    # falls inside such a range with `version_gated=<symbol>`. Symbol for `#else` is
+    # prefixed with `!` to signal negation of the prior conditions.
+    preproc_ranges: list[tuple[int, int, str]] = []
+
+    def _collect_preproc(node) -> None:
+        if node.type == "preproc_conditional_statement":
+            current_label: str | None = None
+            current_start: int | None = None
+            for child in node.children:
+                if child.type == "preproc_if":
+                    cond = child.child_by_field_name("condition")
+                    current_label = _read_text(cond, source).strip() if cond else "?"
+                    current_start = child.end_point[0] + 1
+                elif child.type == "preproc_elif":
+                    if current_label is not None and current_start is not None:
+                        preproc_ranges.append((current_start, child.start_point[0],
+                                                current_label))
+                    cond = child.child_by_field_name("condition")
+                    current_label = _read_text(cond, source).strip() if cond else "?"
+                    current_start = child.end_point[0] + 1
+                elif child.type == "preproc_else":
+                    if current_label is not None and current_start is not None:
+                        preproc_ranges.append((current_start, child.start_point[0],
+                                                current_label))
+                    current_label = "!" + (current_label or "?")
+                    current_start = child.end_point[0] + 1
+                elif child.type == "preproc_endif":
+                    if current_label is not None and current_start is not None:
+                        preproc_ranges.append((current_start, child.start_point[0],
+                                                current_label))
+                    current_label = None
+                    current_start = None
+        for c in node.children:
+            _collect_preproc(c)
+
+    _collect_preproc(root)
+
+    # Preprocessor tagging is applied later, after the call-graph pass adds its edges.
+
+    # ── Call-graph pass (T7 binds, T15 numeric runs, raw_calls) ───────────────
+
+    label_to_nid: dict[str, list[str]] = {}
+    for n in nodes:
+        raw = n.get("label", "")
+        # Strip arity marker like ".Compute(2)" or "MyHandler(1)" → "compute" / "myhandler"
+        normalised = re.sub(r"\(\d*\)$", "", raw.strip()).lstrip(".").lower()
+        if normalised:
+            label_to_nid.setdefault(normalised, []).append(n["id"])
+
+    seen_call_pairs: set[tuple[str, str, str]] = set()
+    raw_calls: list[dict] = []
+
+    def _resolve_callee(name: str, arity: int) -> str | None:
+        candidates = label_to_nid.get(name.lower())
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        # Multiple overloads — prefer the one with matching arity if available
+        for c in candidates:
+            for n in nodes:
+                if n["id"] == c and n.get("arity") == arity:
+                    return c
+        return candidates[0]
+
+    def walk_calls(node, caller_nid: str, ctx: dict) -> None:
+        if node.type in _PROCEDURE_TYPES:
+            return
+        if node.type == "call_expression":
+            func_node = node.child_by_field_name("function")
+            args_node = node.child_by_field_name("arguments")
+            arity = 0
+            if args_node is not None:
+                for arg in args_node.children:
+                    if arg.is_named:
+                        arity += 1
+            callee_name: str | None = None
+            is_member_call = False
+            run_kind: str | None = None
+            if func_node is not None:
+                if func_node.type == "identifier":
+                    callee_name = _read_text(func_node, source)
+                elif func_node.type == "member_expression":
+                    is_member_call = True
+                    member = func_node.child_by_field_name("member")
+                    obj = func_node.child_by_field_name("object")
+                    if member is not None:
+                        callee_name = _read_text(member, source)
+                    if obj is not None and obj.type == "keyword_identifier":
+                        kw_text = _read_text(obj, source).strip()
+                        if kw_text in _RUN_TYPES:
+                            run_kind = _RUN_TYPES[kw_text]
+
+            if callee_name is None:
+                pass
+            else:
+                line = node.start_point[0] + 1
+
+                # T15: Codeunit.Run(50100) / Page.Run(50100) numeric resolution
+                if (run_kind is not None and callee_name == "Run"
+                        and args_node is not None):
+                    int_arg: int | None = None
+                    for arg in args_node.children:
+                        if arg.type == "integer":
+                            try:
+                                int_arg = int(_read_text(arg, source))
+                            except ValueError:
+                                pass
+                            break
+                    if int_arg is not None:
+                        tgt = local_object_id_map.get((run_kind, int_arg))
+                        if tgt is None:
+                            # Defer to cross-file resolution via raw_calls (encoded)
+                            raw_calls.append({
+                                "caller_nid": caller_nid,
+                                "callee": f"__runobj__{run_kind}__{int_arg}",
+                                "is_member_call": True,
+                                "source_file": str_path,
+                                "source_location": f"L{line}",
+                            })
+                        else:
+                            pair = (caller_nid, tgt, "invokes")
+                            if pair not in seen_call_pairs:
+                                seen_call_pairs.add(pair)
+                                add_edge(caller_nid, tgt, "invokes", line)
+                        for c in node.children:
+                            walk_calls(c, caller_nid, ctx)
+                        return
+
+                # T7: BindSubscription / UnbindSubscription
+                if callee_name in _BIND_FN_NAMES and args_node is not None:
+                    # First arg is identifier of a codeunit variable; resolve via local var map
+                    # (we kept locals as `uses` edges — best-effort label lookup here).
+                    for arg in args_node.children:
+                        if arg.type == "identifier":
+                            sub_label = _read_text(arg, source)
+                            tgt = _resolve_callee(sub_label, 0)
+                            if tgt and tgt != caller_nid:
+                                rel = "binds_subscriber" if callee_name == "BindSubscription" else "unbinds_subscriber"
+                                pair = (caller_nid, tgt, rel)
+                                if pair not in seen_call_pairs:
+                                    seen_call_pairs.add(pair)
+                                    add_edge(caller_nid, tgt, rel, line)
+                            break
+
+                # Generic call resolution
+                tgt_nid = _resolve_callee(callee_name, arity) if not is_member_call else None
+                if tgt_nid and tgt_nid != caller_nid:
+                    pair = (caller_nid, tgt_nid, "calls")
+                    if pair not in seen_call_pairs:
+                        seen_call_pairs.add(pair)
+                        add_edge(caller_nid, tgt_nid, "calls", line)
+                elif not tgt_nid:
+                    raw_calls.append({
+                        "caller_nid": caller_nid,
+                        "callee": callee_name,
+                        "is_member_call": is_member_call,
+                        "source_file": str_path,
+                        "source_location": f"L{line}",
+                    })
+
+                # Handler-functions resolution
+                for handler_name in ctx.get("handler_functions", []):
+                    pass  # handled in dedicated pass below
+
+        for c in node.children:
+            walk_calls(c, caller_nid, ctx)
+
+    for caller_nid, body_node, ctx in function_bodies:
+        walk_calls(body_node, caller_nid, ctx)
+
+    # HandlerFunctions resolution: emit uses_handler edges to each named procedure.
+    # Each function_bodies entry's ctx carries handler_functions.
+    for caller_nid, _body, ctx in function_bodies:
+        for handler_name in ctx.get("handler_functions", []):
+            tgt = _resolve_callee(handler_name, 0)
+            if tgt is None or tgt == caller_nid:
+                continue
+            pair = (caller_nid, tgt, "uses_handler")
+            if pair not in seen_call_pairs:
+                seen_call_pairs.add(pair)
+                add_edge(caller_nid, tgt, "uses_handler", 0)
+
+    # ── XML-doc + rationale post-pass (T13) ──────────────────────────────────
+    _emit_al_rationale(path, source, nodes, edges, seen_ids, _RATIONALE_PREFIXES)
+
+    # ── Preprocessor version-gating tagging (T21) ────────────────────────────
+    if preproc_ranges:
+        def _gating_for(line: int) -> str | None:
+            for s, e_, lab in preproc_ranges:
+                if s <= line <= e_:
+                    return lab
+            return None
+
+        for n in nodes:
+            loc = n.get("source_location") or ""
+            m = re.match(r"L(\d+)", loc)
+            if not m:
+                continue
+            label = _gating_for(int(m.group(1)))
+            if label and "version_gated" not in n:
+                n["version_gated"] = label
+        for e in edges:
+            loc = e.get("source_location") or ""
+            m = re.match(r"L(\d+)", loc)
+            if not m:
+                continue
+            label = _gating_for(int(m.group(1)))
+            if label and "version_gated" not in e:
+                e["version_gated"] = label
+
+    # ── Cross-file metadata for extract() to consume (T15) ───────────────────
+
+    # ── Final clean: drop edges referencing nodes outside the file (except imports) ──
+    valid_ids = seen_ids
+    clean_edges = []
+    for edge in edges:
+        if edge["source"] in valid_ids and (
+            edge["target"] in valid_ids
+            or edge["relation"] in ("imports", "imports_from")
+        ):
+            clean_edges.append(edge)
+
+    return {
+        "nodes": nodes,
+        "edges": clean_edges,
+        "raw_calls": raw_calls,
+        "al_object_ids": object_id_index,
+    }
+
+
+def extract_al_app_json(path: Path) -> dict:
+    """Parse `app.json` at the root of an AL/BC app.
+
+    Emits:
+      - one manifest node (object_kind=al_app, with name/publisher/version/idRanges attrs)
+      - depends_on edges to each dependency (publisher + name)
+    Cross-app graphs become possible because two apps depending on the same target
+    will produce edges to a deduplicated app node.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as e:
+        return {"nodes": [], "edges": [], "error": f"app.json parse failed: {e}"}
+
+    str_path = str(path)
+    nodes: list[dict] = []
+    edges: list[dict] = []
+
+    name = (data.get("name") or "").strip()
+    publisher = (data.get("publisher") or "").strip()
+    version = (data.get("version") or "").strip()
+    if not name:
+        # Without a name we can't build a stable id; skip.
+        return {"nodes": [], "edges": []}
+
+    app_nid = _make_id("al_app", publisher, name)
+    app_node: dict = {
+        "id": app_nid, "label": name, "file_type": "code",
+        "source_file": str_path, "source_location": "L1",
+        "object_kind": "al_app", "publisher": publisher,
+        "version": version,
+    }
+    if data.get("id"):
+        app_node["app_id"] = data["id"]
+    if data.get("idRanges"):
+        # Stored as a flat list of "from-to" strings for inspection
+        app_node["id_ranges"] = [
+            f"{r.get('from')}-{r.get('to')}" for r in data["idRanges"] if isinstance(r, dict)
+        ]
+    nodes.append(app_node)
+
+    # File node — same convention as other extractors
+    file_nid = _make_id(str(path))
+    nodes.append({"id": file_nid, "label": path.name, "file_type": "code",
+                  "source_file": str_path, "source_location": "L1"})
+    edges.append({"source": file_nid, "target": app_nid, "relation": "manifest_for",
+                  "confidence": "EXTRACTED", "confidence_score": 1.0,
+                  "source_file": str_path, "source_location": "L1", "weight": 1.0})
+
+    seen_ids = {app_nid, file_nid}
+    for dep in data.get("dependencies") or []:
+        if not isinstance(dep, dict):
+            continue
+        dep_name = (dep.get("name") or "").strip()
+        dep_pub = (dep.get("publisher") or "").strip()
+        dep_ver = (dep.get("version") or "").strip()
+        if not dep_name:
+            continue
+        dep_nid = _make_id("al_app", dep_pub, dep_name)
+        if dep_nid not in seen_ids:
+            seen_ids.add(dep_nid)
+            dep_node: dict = {
+                "id": dep_nid, "label": dep_name, "file_type": "code",
+                "source_file": "", "source_location": "",
+                "object_kind": "al_app", "publisher": dep_pub,
+            }
+            if dep_ver:
+                dep_node["version"] = dep_ver
+            if dep.get("id"):
+                dep_node["app_id"] = dep["id"]
+            nodes.append(dep_node)
+        edges.append({"source": app_nid, "target": dep_nid, "relation": "depends_on",
+                      "confidence": "EXTRACTED", "confidence_score": 1.0,
+                      "source_file": str_path, "source_location": "L1", "weight": 1.0,
+                      "version_required": dep_ver})
+
+    return {"nodes": nodes, "edges": edges}
+
+
+def _emit_al_rationale(path, source: bytes, nodes: list, edges: list,
+                        seen_ids: set, prefixes: tuple) -> None:
+    """Post-pass: scan AL source line-by-line for /// XML-doc and // NOTE/TODO/...
+    rationale comments. Attach them to the nearest following procedure/trigger.
+
+    AL XML-doc format:
+        /// <summary>
+        /// This procedure does X.
+        /// </summary>
+        procedure DoX() begin end;
+    """
+    lines = source.decode("utf-8", errors="replace").splitlines()
+    str_path = str(path)
+
+    # Pre-compute (line_number → procedure_nid) map so rationale can attach to
+    # the nearest procedure that *follows* the comment.
+    proc_starts: list[tuple[int, str]] = []  # (line_number, nid)
+    for n in nodes:
+        kind = n.get("object_kind", "")
+        if kind not in ("procedure", "trigger", "interface_procedure"):
+            continue
+        loc = n.get("source_location", "")
+        m = re.match(r"L(\d+)", loc)
+        if m:
+            proc_starts.append((int(m.group(1)), n["id"]))
+    proc_starts.sort()
+
+    def _next_proc(line_num: int) -> str | None:
+        for pl, pid in proc_starts:
+            if pl >= line_num:
+                return pid
+        return None
+
+    rationale_seq = 0
+
+    # Collect XML-doc summary blocks and inline rationale comments
+    xml_doc_buf: list[tuple[int, str]] = []  # (line_num, text)
+    in_summary = False
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+
+        if stripped.startswith("///"):
+            content = stripped[3:].strip()
+            if "<summary>" in content.lower():
+                in_summary = True
+                content = re.sub(r"</?summary>", "", content, flags=re.IGNORECASE).strip()
+            if "</summary>" in content.lower():
+                in_summary = False
+                content = re.sub(r"</?summary>", "", content, flags=re.IGNORECASE).strip()
+            if content:
+                xml_doc_buf.append((i + 1, content))
+            i += 1
+            continue
+
+        # Non-/// line: flush XML-doc buffer to nearest following procedure
+        if xml_doc_buf:
+            target_nid = _next_proc(xml_doc_buf[0][0])
+            if target_nid is not None:
+                rationale_seq += 1
+                rnid = f"{target_nid}__rationale_{rationale_seq}"
+                if rnid not in seen_ids:
+                    seen_ids.add(rnid)
+                    summary = " ".join(t for _, t in xml_doc_buf)
+                    nodes.append({
+                        "id": rnid, "label": summary[:80],
+                        "file_type": "code", "source_file": str_path,
+                        "source_location": f"L{xml_doc_buf[0][0]}",
+                        "object_kind": "rationale", "rationale_kind": "xml_doc",
+                        "text": summary,
+                    })
+                    edges.append({
+                        "source": rnid, "target": target_nid,
+                        "relation": "rationale_for",
+                        "confidence": "EXTRACTED", "confidence_score": 1.0,
+                        "source_file": str_path,
+                        "source_location": f"L{xml_doc_buf[0][0]}", "weight": 1.0,
+                    })
+            xml_doc_buf = []
+
+        # Inline // NOTE: / // TODO: / // HACK: / // WHY:
+        if stripped.startswith("//"):
+            for prefix in prefixes:
+                if stripped.startswith(prefix):
+                    target_nid = _next_proc(i + 1)
+                    if target_nid is not None:
+                        rationale_seq += 1
+                        rnid = f"{target_nid}__rationale_{rationale_seq}"
+                        text = stripped[len(prefix):].strip()
+                        if rnid not in seen_ids:
+                            seen_ids.add(rnid)
+                            nodes.append({
+                                "id": rnid, "label": prefix.strip("/ :") + ": " + text[:60],
+                                "file_type": "code", "source_file": str_path,
+                                "source_location": f"L{i + 1}",
+                                "object_kind": "rationale",
+                                "rationale_kind": prefix.strip("/ :").lower(),
+                                "text": text,
+                            })
+                            edges.append({
+                                "source": rnid, "target": target_nid,
+                                "relation": "rationale_for",
+                                "confidence": "EXTRACTED", "confidence_score": 1.0,
+                                "source_file": str_path,
+                                "source_location": f"L{i + 1}", "weight": 1.0,
+                            })
+                    break
+        i += 1
+
+
+
+
 def extract_sql(path: Path) -> dict:
     """Extract tables, views, functions, and relationships from .sql files via tree-sitter."""
     try:
@@ -3491,6 +5105,7 @@ def extract(paths: list[Path], cache_root: Path | None = None) -> dict:
         ".v": extract_verilog,
         ".sv": extract_verilog,
         ".sql": extract_sql,
+        ".al": extract_al,
     }
 
     total = len(paths)
@@ -3501,6 +5116,9 @@ def extract(paths: list[Path], cache_root: Path | None = None) -> dict:
         # .blade.php must be checked before suffix lookup since Path.suffix returns .php
         if path.name.endswith(".blade.php"):
             extractor = extract_blade
+        elif path.name == "app.json":
+            # AL/BC manifest — parsed as JSON, not via tree-sitter.
+            extractor = extract_al_app_json
         else:
             extractor = _DISPATCH.get(path.suffix)
         if extractor is None:
@@ -3563,6 +5181,72 @@ def extract(paths: list[Path], cache_root: Path | None = None) -> dict:
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Java cross-file import resolution failed, skipping: %s", exc)
+
+    # ── AL cross-file resolution ──────────────────────────────────────────
+    # 1. Dedupe event placeholder nodes: subscriber-only files emit nodes with empty
+    #    source_file. If a publisher file also emitted the same event id with full
+    #    location info, prefer that record so build_graph's NetworkX merge keeps the
+    #    real source pointer instead of the placeholder.
+    al_paths = [p for p in paths if p.suffix == ".al"]
+    if al_paths:
+        # Group all_nodes by id, choose the most-informative entry
+        seen_event_nids: dict[str, dict] = {}
+        kept_nodes: list[dict] = []
+        for n in all_nodes:
+            if n.get("object_kind") != "event":
+                kept_nodes.append(n)
+                continue
+            nid = n["id"]
+            existing = seen_event_nids.get(nid)
+            if existing is None:
+                seen_event_nids[nid] = n
+                kept_nodes.append(n)
+                continue
+            # Prefer the entry that has source_file populated; merge other attrs.
+            if not existing.get("source_file") and n.get("source_file"):
+                existing["source_file"] = n["source_file"]
+                existing["source_location"] = n.get("source_location") or existing.get("source_location")
+            for k in ("publisher_kind",):
+                if n.get(k) and not existing.get(k):
+                    existing[k] = n[k]
+        all_nodes = kept_nodes
+
+        # 2. Numeric Codeunit.Run(N) / Page.Run(N) cross-file resolution.
+        #    Per-file extractors leave raw_calls entries with callee "__runobj__kind__N".
+        global_object_id_index: dict[tuple[str, int], str] = {}
+        for result in per_file:
+            for rec in result.get("al_object_ids", []) or []:
+                key = (rec["kind"], rec["id"])
+                global_object_id_index.setdefault(key, rec["nid"])
+
+        existing_pairs_al = {(e["source"], e["target"]) for e in all_edges}
+        for result in per_file:
+            for rc in list(result.get("raw_calls", [])):
+                callee = rc.get("callee", "")
+                if not callee.startswith("__runobj__"):
+                    continue
+                # __runobj__codeunit__50100
+                try:
+                    _, _, kind, oid = callee.split("__")
+                    oid_int = int(oid)
+                except ValueError:
+                    continue
+                tgt = global_object_id_index.get((kind, oid_int))
+                caller = rc["caller_nid"]
+                if tgt and tgt != caller and (caller, tgt) not in existing_pairs_al:
+                    existing_pairs_al.add((caller, tgt))
+                    all_edges.append({
+                        "source": caller,
+                        "target": tgt,
+                        "relation": "invokes",
+                        "confidence": "EXTRACTED",
+                        "confidence_score": 1.0,
+                        "source_file": rc.get("source_file", ""),
+                        "source_location": rc.get("source_location"),
+                        "weight": 1.0,
+                    })
+                # Mark as handled so the generic resolver below ignores it.
+                rc["callee"] = ""
 
     # Cross-file call resolution for all languages
     # Each extractor saved unresolved calls in raw_calls. Now that we have all
@@ -3628,8 +5312,10 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         ".java", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp",
         ".rb", ".cs", ".kt", ".kts", ".scala", ".php", ".swift",
         ".lua", ".toc", ".zig", ".ps1",
-        ".m", ".mm",
+        ".m", ".mm", ".al",
     }
+    # Files we accept by exact name regardless of suffix — currently AL's manifest.
+    _FILENAMES = {"app.json"}
     from graphify.detect import _load_graphifyignore, _is_ignored
     ignore_root = root if root is not None else target
     patterns = _load_graphifyignore(ignore_root)
@@ -3642,6 +5328,12 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         for ext in sorted(_EXTENSIONS):
             results.extend(
                 p for p in target.rglob(f"*{ext}")
+                if not any(part.startswith(".") for part in p.parts)
+                and not _ignored(p)
+            )
+        for fname in _FILENAMES:
+            results.extend(
+                p for p in target.rglob(fname)
                 if not any(part.startswith(".") for part in p.parts)
                 and not _ignored(p)
             )
@@ -3661,7 +5353,8 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
             continue
         for fname in filenames:
             p = dp / fname
-            if p.suffix in _EXTENSIONS and not fname.startswith(".") and not _ignored(p):
+            if (p.suffix in _EXTENSIONS or fname in _FILENAMES) \
+                    and not fname.startswith(".") and not _ignored(p):
                 results.append(p)
     return sorted(results)
 

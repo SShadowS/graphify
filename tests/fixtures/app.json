@@ -1,0 +1,26 @@
+{
+  "id": "11111111-2222-3333-4444-555555555555",
+  "name": "My BC App",
+  "publisher": "Acme",
+  "version": "1.0.0.0",
+  "platform": "23.0.0.0",
+  "application": "23.0.0.0",
+  "idRanges": [
+    { "from": 50100, "to": 50149 },
+    { "from": 60000, "to": 60099 }
+  ],
+  "dependencies": [
+    {
+      "id": "437dbf0e-84ff-417a-965d-ed2bb9650972",
+      "name": "Base Application",
+      "publisher": "Microsoft",
+      "version": "23.0.0.0"
+    },
+    {
+      "id": "63ca2fa4-4f03-4f2b-a480-172fef340d3f",
+      "name": "System Application",
+      "publisher": "Microsoft",
+      "version": "23.0.0.0"
+    }
+  ]
+}

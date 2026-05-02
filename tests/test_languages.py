@@ -5,7 +5,7 @@ import pytest
 from graphify.extract import (
     extract_java, extract_c, extract_cpp, extract_ruby,
     extract_csharp, extract_kotlin, extract_scala, extract_php,
-    extract_swift, extract_go, extract_julia,
+    extract_swift, extract_go, extract_julia, extract_al,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -560,3 +560,537 @@ def test_julia_no_dangling_edges():
     node_ids = {n["id"] for n in r["nodes"]}
     for e in r["edges"]:
         assert e["source"] in node_ids, f"Dangling source: {e}"
+
+
+# ---------------------------------------------------------------------------
+# AL (Microsoft Dynamics 365 Business Central)
+# ---------------------------------------------------------------------------
+
+def test_al_no_error():
+    r = extract_al(FIXTURES / "sample.al")
+    assert "error" not in r, r.get("error")
+
+
+def test_al_finds_codeunit():
+    r = extract_al(FIXTURES / "sample.al")
+    labels = [n["label"] for n in r["nodes"]]
+    assert "Sales Helper" in labels
+
+
+def test_al_finds_table_and_interface():
+    r = extract_al(FIXTURES / "sample.al")
+    labels = [n["label"] for n in r["nodes"]]
+    assert "My Table" in labels
+    assert "IFoo" in labels
+    assert "My Enum" in labels
+
+
+def test_al_finds_procedures_and_trigger():
+    r = extract_al(FIXTURES / "sample.al")
+    labels = [n["label"] for n in r["nodes"]]
+    assert any("CalculateTotal" in l for l in labels)
+    assert any("DoExtra" in l for l in labels)
+    assert any("OnRun" in l for l in labels)
+    assert any("Bar" in l for l in labels)
+
+
+def test_al_finds_using_imports():
+    r = extract_al(FIXTURES / "sample.al")
+    relations = {e["relation"] for e in r["edges"]}
+    assert "imports" in relations
+    import_targets = {e["target"] for e in r["edges"] if e["relation"] == "imports"}
+    # Namespace IDs are normalised: System.Utilities -> system_utilities
+    assert any("system" in t and "utilities" in t for t in import_targets)
+
+
+def test_al_extension_emits_extends():
+    r = extract_al(FIXTURES / "sample.al")
+    assert any(e["relation"] == "extends" for e in r["edges"])
+
+
+def test_al_emits_calls():
+    r = extract_al(FIXTURES / "sample.al")
+    call_edges = [e for e in r["edges"] if e["relation"] == "calls"]
+    assert len(call_edges) >= 1
+    for e in call_edges:
+        assert e["confidence"] == "EXTRACTED"
+
+
+def test_al_no_dangling_edges():
+    r = extract_al(FIXTURES / "sample.al")
+    node_ids = {n["id"] for n in r["nodes"]}
+    for e in r["edges"]:
+        assert e["source"] in node_ids, f"Dangling source: {e}"
+
+
+def test_al_event_subscriber_edge():
+    r = extract_al(FIXTURES / "sample.al")
+    relations = {e["relation"] for e in r["edges"]}
+    assert "subscribes_to" in relations
+    sub_edges = [e for e in r["edges"] if e["relation"] == "subscribes_to"]
+    targets = {e["target"] for e in sub_edges}
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    target_labels = {labels[t] for t in targets}
+    assert any("OnAfterPostSalesDoc" in l for l in target_labels)
+    assert any("OnSomethingHappened" in l for l in target_labels)
+
+
+def test_al_event_publisher_edge():
+    r = extract_al(FIXTURES / "sample.al")
+    relations = {e["relation"] for e in r["edges"]}
+    assert "publishes" in relations
+    pub_edges = [e for e in r["edges"] if e["relation"] == "publishes"]
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    pub_targets = {labels[e["target"]] for e in pub_edges}
+    assert any("OnSomethingHappened" in l for l in pub_targets)
+    assert any("OnBeforeFoo" in l for l in pub_targets)
+
+
+def test_al_publisher_and_subscriber_share_event_node():
+    """Subscriber to 'Sales Publisher::OnSomethingHappened' should resolve to the same node
+    that the publisher procedure publishes — same canonical event ID."""
+    r = extract_al(FIXTURES / "sample.al")
+    pub_targets = {e["target"] for e in r["edges"] if e["relation"] == "publishes"}
+    sub_targets = {e["target"] for e in r["edges"] if e["relation"] == "subscribes_to"}
+    # At least one event has both a publisher and a subscriber inside this single file.
+    assert pub_targets & sub_targets, (
+        f"publishes={pub_targets}, subscribes_to={sub_targets} — expected overlap "
+        f"for Sales Publisher::OnSomethingHappened"
+    )
+
+
+# ---------------------------------------------------------------------------
+# AL — comprehensive tier tests against sample_al_full.al
+# ---------------------------------------------------------------------------
+
+def _full():
+    return extract_al(FIXTURES / "sample_al_full.al")
+
+
+def _by_relation(r, relation):
+    return [e for e in r["edges"] if e["relation"] == relation]
+
+
+def _by_id(r, nid):
+    for n in r["nodes"]:
+        if n["id"] == nid:
+            return n
+    return None
+
+
+def _label_for(r, nid):
+    n = _by_id(r, nid)
+    return n["label"] if n else None
+
+
+# ── T1: Property-based object references ─────────────────────────────────────
+
+def test_al_full_no_error():
+    r = _full()
+    assert "error" not in r, r.get("error")
+
+
+def test_al_t1_source_table_binding():
+    r = _full()
+    assert _by_relation(r, "binds_table"), "page SourceTable did not emit binds_table edge"
+
+
+def test_al_t1_lookup_drilldown_pages():
+    r = _full()
+    rels = {e["relation"] for e in r["edges"]}
+    assert "lookup_page" in rels
+    assert "drilldown_page" in rels
+
+
+def test_al_t1_run_object_invokes():
+    r = _full()
+    invokes = _by_relation(r, "invokes")
+    targets = {_label_for(r, e["target"]) for e in invokes}
+    assert "Sales-Post" in targets, f"action RunObject Codeunit \"Sales-Post\" not invoked. invokes={targets}"
+
+
+def test_al_t1_implements_clause_multi():
+    r = _full()
+    impls = _by_relation(r, "implements")
+    iface_targets = {_label_for(r, e["target"]) for e in impls}
+    assert {"IFoo", "IBar"} <= iface_targets, f"implements interfaces wrong: {iface_targets}"
+
+
+def test_al_t1_subform_part_embeds_page():
+    r = _full()
+    embeds = _by_relation(r, "embeds_page")
+    assert embeds, "page subform part did not emit embeds_page edge"
+
+
+# ── T2: TableRelation foreign keys ──────────────────────────────────────────
+
+def test_al_t2_simple_table_relation():
+    r = _full()
+    # Customer No. field has TableRelation = Customer
+    refs = _by_relation(r, "references")
+    targets = {_label_for(r, e["target"]) for e in refs}
+    assert "Customer" in targets, f"TableRelation Customer missing. refs={targets}"
+
+
+def test_al_t2_conditional_table_relation():
+    r = _full()
+    refs = _by_relation(r, "references")
+    targets = {_label_for(r, e["target"]) for e in refs}
+    assert "Item" in targets and "Resource" in targets, (
+        f"IF/THEN/ELSE TableRelation didn't pick up both branches. refs={targets}"
+    )
+
+
+# ── T3: FlowField CalcFormula ────────────────────────────────────────────────
+
+def test_al_t3_flowfield_sum_lookup_exist():
+    r = _full()
+    rels = {e["relation"] for e in r["edges"]}
+    assert "flowfield_sum" in rels
+    assert "flowfield_lookup" in rels
+    assert "flowfield_exist" in rels
+
+
+def test_al_t3_flowfield_filter_columns():
+    r = _full()
+    # WHERE clause field references emit filters_by edges
+    assert _by_relation(r, "filters_by"), "CalcFormula WHERE clause did not produce filters_by edges"
+
+
+# ── T4: Report / Query / XmlPort dataitems ──────────────────────────────────
+
+def test_al_t4_report_dataset():
+    r = _full()
+    dataitems = _by_relation(r, "data_item")
+    assert dataitems, "no data_item edges from report/query"
+    selects = _by_relation(r, "selects_from")
+    assert selects, "dataitem did not emit selects_from edge"
+
+
+def test_al_t4_report_columns():
+    r = _full()
+    cols = _by_relation(r, "has_column")
+    assert cols, "report/query has no columns"
+
+
+def test_al_t4_xmlport_schema():
+    r = _full()
+    schema_kids = _by_relation(r, "schema_child")
+    assert schema_kids, "xmlport schema_child edges missing"
+
+
+# ── T5: Procedure overload disambiguation ───────────────────────────────────
+
+def test_al_t5_overloaded_compute():
+    r = _full()
+    # Three "Compute" overloads with arities 0, 1, 2 should produce three distinct nodes.
+    compute_nodes = [n for n in r["nodes"] if n.get("label", "").startswith("Compute") or
+                     n.get("label", "").startswith(".Compute")]
+    arities = sorted({n.get("arity", -1) for n in compute_nodes})
+    assert {0, 1, 2} <= set(arities), f"missing overload arities. got: {arities}"
+
+
+# ── T6: Full type-reference extraction ──────────────────────────────────────
+
+def test_al_t6_param_type_uses():
+    r = _full()
+    uses = _by_relation(r, "uses")
+    # Procedure parameter `Sales: Record "Sales Header"` → uses edge from method to table
+    targets = {_label_for(r, e["target"]) for e in uses}
+    assert "Sales Header" in targets, f"parameter type not extracted. uses={targets}"
+
+
+# ── T7: Event refinements ───────────────────────────────────────────────────
+
+def test_al_t7_event_id_includes_object_kind():
+    r = _full()
+    # Subscribers in the fixture target Codeunit::"Sales-Post" and Page::"Customer Card"
+    # — same event name "OnQueryClosePage" on a page should NOT collide with codeunit events.
+    sub_edges = _by_relation(r, "subscribes_to")
+    target_labels = {_label_for(r, e["target"]) for e in sub_edges}
+    assert any(l and l.startswith("Codeunit::") for l in target_labels)
+    assert any(l and l.startswith("Page::") for l in target_labels)
+
+
+def test_al_t7_event_element_name_disambiguates():
+    r = _full()
+    # OnAfterValidateEvent on Customer.Name and Customer.E-Mail → distinct event nodes.
+    sub_edges = _by_relation(r, "subscribes_to")
+    target_labels = {_label_for(r, e["target"]) for e in sub_edges}
+    name_events = [l for l in target_labels if l and "OnAfterValidateEvent" in l]
+    assert len(name_events) >= 2, (
+        f"element_name didn't disambiguate. validate-event labels: {name_events}"
+    )
+
+
+# ── T8: Permission sets ──────────────────────────────────────────────────────
+
+def test_al_t8_grants_permission_edges():
+    r = _full()
+    grants = _by_relation(r, "grants_permission")
+    target_labels = {_label_for(r, e["target"]) for e in grants}
+    # Permission set names tabledata Customer + tabledata "Sales Line"
+    # plus codeunit/page/report grants
+    assert "Customer" in target_labels
+    assert "Sales-Post" in target_labels
+    # Letter codes captured
+    perm_letters = {e.get("permission") for e in grants}
+    assert "RIMD" in perm_letters or any("R" in (p or "") for p in perm_letters)
+
+
+def test_al_t8_includes_permission_set():
+    r = _full()
+    incs = _by_relation(r, "includes")
+    targets = {_label_for(r, e["target"]) for e in incs}
+    assert "D365 BASIC" in targets
+
+
+# ── T9: Test framework metadata ─────────────────────────────────────────────
+
+def test_al_t9_test_codeunit_attr():
+    r = _full()
+    test_codeunits = [n for n in r["nodes"] if n.get("test_codeunit") is True]
+    assert test_codeunits, "no codeunit marked test_codeunit"
+
+
+def test_al_t9_test_method_attr():
+    r = _full()
+    test_methods = [n for n in r["nodes"] if n.get("test_method") is True]
+    assert test_methods, "no procedure marked test_method"
+
+
+def test_al_t9_handler_functions_resolved():
+    r = _full()
+    # [HandlerFunctions('MyModalHandler,MyConfirmHandler')] on TestPostingFlow should
+    # produce uses_handler edges to those procedures.
+    handlers = _by_relation(r, "uses_handler")
+    assert len(handlers) >= 2, f"expected >=2 uses_handler edges, got {len(handlers)}"
+
+
+# ── T10: Trigger taxonomy ───────────────────────────────────────────────────
+
+def test_al_t10_trigger_kind_tagged():
+    r = _full()
+    triggers = [n for n in r["nodes"] if n.get("object_kind") == "trigger"]
+    kinds = {n.get("trigger_kind") for n in triggers}
+    assert {"OnRun", "OnInsert", "OnModify", "OnQueryClosePage"} & kinds, (
+        f"trigger_kind missing. got: {kinds}"
+    )
+
+
+# ── T11: Visibility ─────────────────────────────────────────────────────────
+
+def test_al_t11_visibility_attr():
+    r = _full()
+    procs = [n for n in r["nodes"] if n.get("object_kind") == "procedure"]
+    visibilities = {n.get("visibility") for n in procs}
+    assert {"local", "public"} <= visibilities, f"missing visibility variants: {visibilities}"
+    assert "internal" in visibilities, "no internal-modifier procedure detected"
+
+
+# ── T12: Obsolete metadata ──────────────────────────────────────────────────
+
+def test_al_t12_obsolete_on_object():
+    r = _full()
+    obsolete_objs = [n for n in r["nodes"]
+                     if n.get("obsolete") and n.get("object_kind") == "codeunit"]
+    assert obsolete_objs, "ObsoleteState not captured on codeunit"
+
+
+def test_al_t12_obsolete_on_field():
+    r = _full()
+    obsolete_fields = [n for n in r["nodes"]
+                       if n.get("obsolete") and n.get("object_kind") == "field"]
+    assert obsolete_fields, "ObsoleteState not captured on field"
+
+
+def test_al_t12_obsolete_on_procedure():
+    r = _full()
+    obsolete_procs = [n for n in r["nodes"]
+                      if n.get("obsolete") is True and n.get("object_kind") == "procedure"]
+    assert obsolete_procs, "[Obsolete] attribute not captured on procedure"
+
+
+# ── T13: XML-doc + rationale ────────────────────────────────────────────────
+
+def test_al_t13_xml_doc_rationale():
+    r = _full()
+    rationales = [n for n in r["nodes"] if n.get("object_kind") == "rationale"]
+    assert any(n.get("rationale_kind") == "xml_doc" for n in rationales), (
+        "no XML-doc rationale extracted"
+    )
+
+
+def test_al_t13_inline_note_rationale():
+    r = _full()
+    rationales = [n for n in r["nodes"] if n.get("object_kind") == "rationale"]
+    kinds = {n.get("rationale_kind") for n in rationales}
+    assert kinds & {"note", "todo"}, f"no NOTE/TODO rationale. got: {kinds}"
+
+
+# ── T14: Enum values as child nodes ─────────────────────────────────────────
+
+def test_al_t14_enum_value_nodes():
+    r = _full()
+    members = _by_relation(r, "member_of")
+    assert len(members) >= 3, f"expected >=3 enum value member_of edges, got {len(members)}"
+    enum_values = [n for n in r["nodes"] if n.get("object_kind") == "enum_value"]
+    labels = {n["label"] for n in enum_values}
+    assert {"First", "Second", "Third"} <= labels
+
+
+def test_al_t14_enumextension_adds_values():
+    r = _full()
+    enum_values = [n for n in r["nodes"] if n.get("object_kind") == "enum_value"]
+    labels = {n["label"] for n in enum_values}
+    assert {"Fourth", "Fifth"} <= labels, f"enumextension values missing. got: {labels}"
+
+
+# ── T15: Numeric Codeunit/Page/Report.Run resolution ────────────────────────
+
+def test_al_t15_numeric_run_resolves_in_file():
+    r = _full()
+    # Sales Helper's OnRun trigger calls Codeunit.Run(50100), Page.Run(50100), Report.Run(50100).
+    # All three target objects exist in the same file (codeunit 50100, page 50100, report 50100).
+    invokes = _by_relation(r, "invokes")
+    # At least the codeunit and page should resolve to the corresponding object nodes by id.
+    target_ids = {e["target"] for e in invokes}
+    # The codeunit 50100 "Sales Helper" itself should be a target.
+    sales_helper_nodes = [n for n in r["nodes"] if n.get("label") == "Sales Helper"]
+    assert sales_helper_nodes, "Sales Helper codeunit missing"
+    # Numeric Codeunit.Run(50100) within Sales Helper resolves to itself, but caller==target
+    # is filtered out. So we just check at least one invokes edge exists from the trigger.
+    assert any(_by_id(r, e["source"]) and _by_id(r, e["source"]).get("trigger_kind") == "OnRun"
+               for e in invokes), "no invokes edge originating from OnRun trigger"
+
+
+# ── T16: Profile RoleCenter + Customizations ────────────────────────────────
+
+def test_al_t16_profile_role_center():
+    r = _full()
+    rc = _by_relation(r, "role_center")
+    assert rc, "profile RoleCenter not captured"
+
+
+def test_al_t16_profile_customizations():
+    r = _full()
+    cust = _by_relation(r, "customizes")
+    assert len(cust) >= 2, f"expected >=2 customizes edges, got {len(cust)}"
+
+
+# ── T17: Entitlement Permissions ────────────────────────────────────────────
+
+def test_al_t17_entitlement_permissions():
+    r = _full()
+    grants = _by_relation(r, "grants_permission")
+    # Entitlement "My Entitlement" should also produce grants_permission edges.
+    sources = {_label_for(r, e["source"]) for e in grants}
+    assert "My Entitlement" in sources, (
+        f"entitlement did not emit grants_permission. sources: {sources}"
+    )
+
+
+# ── T18: ControlAddin external_resource ─────────────────────────────────────
+
+def test_al_t18_controladdin_scripts():
+    r = _full()
+    res = _by_relation(r, "external_resource")
+    assert res, "controladdin Scripts/StyleSheets did not emit external_resource"
+    # Several script paths plus 1 stylesheet
+    assert len(res) >= 4
+
+
+# ── T20: Page area/group hierarchy ──────────────────────────────────────────
+
+def test_al_t20_page_layout_hierarchy():
+    r = _full()
+    layout_kids = _by_relation(r, "layout_child")
+    assert layout_kids, "page layout area/group hierarchy missing"
+    actions_kids = _by_relation(r, "actions_child")
+    assert actions_kids, "page actions area/group hierarchy missing"
+
+
+def test_al_t20_page_actions():
+    r = _full()
+    has_action = _by_relation(r, "has_action")
+    assert has_action, "page action_declaration not emitted"
+
+
+# ── Cross-file: T7 event sharing + T15 numeric Run resolution ───────────────
+
+def test_al_cross_file_event_sharing_and_run_resolution(tmp_path):
+    from graphify.extract import extract as al_extract
+    pub = FIXTURES / "al_xfile_publisher.al"
+    sub = FIXTURES / "al_xfile_subscriber.al"
+    r = al_extract([pub, sub])
+    edges = r["edges"]
+    pub_targets = {e["target"] for e in edges if e["relation"] == "publishes"}
+    sub_targets = {e["target"] for e in edges if e["relation"] == "subscribes_to"}
+    assert pub_targets & sub_targets, (
+        f"cross-file event node not shared. pub={pub_targets} sub={sub_targets}"
+    )
+
+    # Codeunit.Run(60001) inside the subscriber file should resolve to the X-File Target
+    # codeunit defined in the publisher file.
+    invokes = [e for e in edges if e["relation"] == "invokes"]
+    target_labels = set()
+    for e in invokes:
+        for n in r["nodes"]:
+            if n["id"] == e["target"]:
+                target_labels.add(n["label"])
+                break
+    assert "X-File Target" in target_labels, (
+        f"Codeunit.Run(60001) cross-file resolution failed. invokes targets: {target_labels}"
+    )
+
+
+def test_al_t19_app_json_manifest():
+    from graphify.extract import extract_al_app_json
+    r = extract_al_app_json(FIXTURES / "app.json")
+    assert "error" not in r, r.get("error")
+    # Manifest node + 2 dependency nodes + file node = 4
+    apps = [n for n in r["nodes"] if n.get("object_kind") == "al_app"]
+    assert len(apps) >= 3, f"expected >=3 al_app nodes, got {len(apps)}"
+    labels = {n["label"] for n in apps}
+    assert "My BC App" in labels
+    assert "Base Application" in labels
+    assert "System Application" in labels
+    deps = [e for e in r["edges"] if e["relation"] == "depends_on"]
+    assert len(deps) == 2
+    # Version pin captured
+    assert all(e.get("version_required") == "23.0.0.0" for e in deps)
+
+
+def test_al_t19_app_json_dispatch():
+    """`extract([app.json, my.al])` should call extract_al_app_json for the manifest."""
+    from graphify.extract import extract as ex
+    r = ex([FIXTURES / "app.json", FIXTURES / "sample.al"])
+    apps = [n for n in r["nodes"] if n.get("object_kind") == "al_app"]
+    assert apps, "extract() did not route app.json through extract_al_app_json"
+
+
+def test_al_t21_preprocessor_version_gating():
+    r = _full()
+    # Calls inside #if/elif/else branches should be tagged via version_gated.
+    gated_edges = [e for e in r["edges"] if e.get("version_gated")]
+    assert gated_edges, "no edges tagged with version_gated"
+    labels = {e["version_gated"] for e in gated_edges}
+    assert "BC23" in labels, f"version_gated for #if branch missing. got: {labels}"
+    # The #else branch should be flagged with the negated condition (`!BC18`).
+    assert any(l.startswith("!") for l in labels), (
+        f"version_gated for #else branch should be negated. got: {labels}"
+    )
+
+
+def test_al_cross_file_event_node_has_publisher_source(tmp_path):
+    """Subscriber-only files emit event nodes with empty source_file. After extract()
+    merges per-file results, the placeholder must be replaced by the publisher's real
+    source_file pointer."""
+    from graphify.extract import extract as al_extract
+    pub = FIXTURES / "al_xfile_publisher.al"
+    sub = FIXTURES / "al_xfile_subscriber.al"
+    r = al_extract([pub, sub])
+    event_nodes = [n for n in r["nodes"] if n.get("object_kind") == "event"]
+    # Each event node should have non-empty source_file or source_location.
+    bad = [n for n in event_nodes if not n.get("source_file") and not n.get("source_location")]
+    assert not bad, f"event nodes still have empty source_file: {bad}"
