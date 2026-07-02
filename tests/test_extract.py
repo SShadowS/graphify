@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 from graphify.extract import extract_python, extract, collect_files, _make_id
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -57,13 +58,17 @@ def test_extract_merges_multiple_files():
 
 
 def test_collect_files_from_dir():
+    from graphify.detect import CODE_EXTENSIONS
     files = collect_files(FIXTURES)
-    supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs",
-                 ".java", ".c", ".cpp", ".cc", ".cxx", ".rb",
-                 ".cs", ".kt", ".kts", ".scala", ".php", ".h", ".hpp",
-                 ".swift", ".lua", ".toc", ".zig", ".ps1", ".ex", ".exs",
-                 ".m", ".mm"}
-    assert all(f.suffix in supported for f in files)
+    # A file is collected iff its suffix is a known code extension, or it is one
+    # of the name-based special cases (AL manifest / Blade template).
+    def _supported(f):
+        return (
+            f.suffix in CODE_EXTENSIONS
+            or f.name.lower() == "app.json"
+            or f.name.lower().endswith(".blade.php")
+        )
+    assert all(_supported(f) for f in files)
     assert len(files) > 0
 
 
@@ -77,7 +82,10 @@ def test_collect_files_follows_symlinked_directory(tmp_path):
     real_dir = tmp_path / "real_src"
     real_dir.mkdir()
     (real_dir / "lib.py").write_text("x = 1")
-    (tmp_path / "linked_src").symlink_to(real_dir)
+    try:
+        (tmp_path / "linked_src").symlink_to(real_dir)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
 
     files_no = collect_files(tmp_path, follow_symlinks=False)
     files_yes = collect_files(tmp_path, follow_symlinks=True)
@@ -90,7 +98,10 @@ def test_collect_files_handles_circular_symlinks(tmp_path):
     sub = tmp_path / "pkg"
     sub.mkdir()
     (sub / "mod.py").write_text("x = 1")
-    (sub / "cycle").symlink_to(tmp_path)
+    try:
+        (sub / "cycle").symlink_to(tmp_path)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
 
     files = collect_files(tmp_path, follow_symlinks=True)
     assert any(f.name == "mod.py" for f in files)
@@ -122,6 +133,13 @@ def test_calls_edges_are_extracted():
         if edge["relation"] == "calls":
             assert edge["confidence"] == "EXTRACTED"
             assert edge["weight"] == 1.0
+
+
+def test_python_call_edges_have_call_context():
+    result = extract_python(FIXTURES / "sample_calls.py")
+    call_edges = [e for e in result["edges"] if e["relation"] == "calls"]
+    assert call_edges
+    assert all(e.get("context") == "call" for e in call_edges)
 
 
 def test_calls_no_self_loops():
@@ -168,3 +186,25 @@ def test_calls_deduplication():
     result = extract_python(FIXTURES / "sample_calls.py")
     call_pairs = [(e["source"], e["target"]) for e in result["edges"] if e["relation"] == "calls"]
     assert len(call_pairs) == len(set(call_pairs)), "Duplicate calls edges found"
+
+
+def test_cross_file_calls_skip_ambiguous_duplicate_labels(tmp_path):
+    """Unqualified cross-file calls must not guess between duplicate helper names."""
+    caller = tmp_path / "caller.py"
+    helper_a = tmp_path / "a.py"
+    helper_b = tmp_path / "b.py"
+    caller.write_text("def run():\n    log()\n")
+    helper_a.write_text("def log():\n    return 'a'\n")
+    helper_b.write_text("def log():\n    return 'b'\n")
+
+    result = extract([caller, helper_a, helper_b], cache_root=tmp_path)
+    nodes = {n["id"]: n for n in result["nodes"]}
+    calls = [
+        e for e in result["edges"]
+        if e["relation"] == "calls" and e["confidence"] == "INFERRED"
+    ]
+
+    assert not any(
+        nodes[e["source"]]["label"] == "run()" and nodes[e["target"]]["label"] == "log()"
+        for e in calls
+    )

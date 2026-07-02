@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 from graphify.detect import classify_file, count_words, detect, FileType, _looks_like_paper, _is_ignored, _load_graphifyignore
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -118,7 +119,10 @@ def test_detect_follows_symlinked_directory(tmp_path):
     real_dir = tmp_path / "real_lib"
     real_dir.mkdir()
     (real_dir / "util.py").write_text("x = 1")
-    (tmp_path / "linked_lib").symlink_to(real_dir)
+    try:
+        (tmp_path / "linked_lib").symlink_to(real_dir)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
 
     result_no = detect(tmp_path, follow_symlinks=False)
     result_yes = detect(tmp_path, follow_symlinks=True)
@@ -130,7 +134,10 @@ def test_detect_follows_symlinked_directory(tmp_path):
 
 def test_detect_follows_symlinked_file(tmp_path):
     (tmp_path / "real.py").write_text("x = 1")
-    (tmp_path / "link.py").symlink_to(tmp_path / "real.py")
+    try:
+        (tmp_path / "link.py").symlink_to(tmp_path / "real.py")
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
 
     result = detect(tmp_path, follow_symlinks=True)
     code = result["files"]["code"]
@@ -214,7 +221,10 @@ def test_detect_handles_circular_symlinks(tmp_path):
     sub = tmp_path / "a"
     sub.mkdir()
     (sub / "main.py").write_text("x = 1")
-    (sub / "loop").symlink_to(tmp_path)
+    try:
+        (sub / "loop").symlink_to(tmp_path)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
 
     result = detect(tmp_path, follow_symlinks=True)
     assert any("main.py" in f for f in result["files"]["code"])
